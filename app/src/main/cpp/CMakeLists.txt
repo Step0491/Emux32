@@ -27,6 +27,7 @@ target_link_libraries(
     emux_shim
     ${log-lib}
     dl
+    android
 )
 
 # 2. Static AOT Recompiler Engine (ARM32/Thumb ELF32 -> AArch64 ELF64)

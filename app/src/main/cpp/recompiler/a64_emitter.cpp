@@ -48,6 +48,8 @@ void A64Emitter::patchU32(size_t byteOffset, uint32_t insn) {
 }
 
 void A64Emitter::emitGotCall(uint32_t gotSlot) {
+    // Preserve X29/X30 across shim call so leaf functions & BX tail calls never lose host LR
+    emitStpPre64(29, kHostLr, kHostSp, -16);
     TextPatchSite ps{};
     ps.textByteOffset = static_cast<uint32_t>(code_.size());
     ps.kind = TextPatchKind::GotLoadX16;
@@ -56,6 +58,7 @@ void A64Emitter::emitGotCall(uint32_t gotSlot) {
     emitNop(); // ADRP X16, gotSlotPage
     emitNop(); // LDR X16, [X16, #gotSlotOff]
     emitBlr(kScratch0);
+    emitLdpPost64(29, kHostLr, kHostSp, 16);
 }
 
 void A64Emitter::emitModuleInitStub() {
@@ -523,8 +526,21 @@ void A64Emitter::translateInsn(const A32Insn& insn, const Elf32Image& image, A64
             break;
         case A32Op::Mov:
             if (insn.rd == 15) {
-                if (!insn.hasImm && insn.rm == 14) emitRet(kHostLr);
-                else emitNop();
+                if (!insn.hasImm && insn.rm == 14) {
+                    emitRet(kHostLr);
+                } else if (!insn.hasImm) {
+                    emitMovReg32(kScratch1, rm);
+                    emitMovReg64(4, 3);
+                    emitMovReg64(3, 2);
+                    emitMovReg64(2, 1);
+                    emitMovReg64(1, 0);
+                    emitMovReg32(0, kScratch1);
+                    emitMovReg32(5, kGuestSp);
+                    emitGotCall(kGotDispatchIndirect);
+                    emitRet(kHostLr);
+                } else {
+                    emitNop();
+                }
             } else if (insn.hasImm) {
                 emitMovImm32(rd, insn.imm);
             } else {
@@ -945,15 +961,79 @@ A64EmitResult A64Emitter::emitFromElf32(const Elf32Image& image) {
     const size_t trampBase = code_.size(); // 32
     code_.resize(trampBase + fnExports.size() * kTrampolineBytes, 0);
 
-    for (const auto& range : image.codeRanges) {
-        const uint8_t* ptr = image.ptrAt(range.start, range.end - range.start);
-        if (!ptr) continue;
+    // Collect sorted ISA mode anchors (ARM32 vs Thumb-2) so mixed-mode .so binaries
+    // (like libunity.so, libngserv.so, libgwallet.so + ARM32 .plt stubs) decode accurately.
+    struct ModeAnchor {
+        uint32_t addr;
+        bool isThumb;
+    };
+    std::vector<ModeAnchor> anchors;
+    anchors.reserve(image.exports.size() + image.initArray.size() + image.finiArray.size() + image.pltStubMap.size() + 4);
+    for (const auto& exp : image.exports) {
+        if (exp.isFunction() && exp.address() >= image.minVaddr && exp.address() < image.maxVaddr) {
+            anchors.push_back({exp.address(), exp.isThumb()});
+        }
+    }
+    if (image.initFunc) anchors.push_back({image.initFunc & ~1u, (image.initFunc & 1u) != 0});
+    for (uint32_t fn : image.initArray) {
+        if (fn && fn != 0xFFFFFFFFu) anchors.push_back({fn & ~1u, (fn & 1u) != 0});
+    }
+    if (image.finiFunc) anchors.push_back({image.finiFunc & ~1u, (image.finiFunc & 1u) != 0});
+    for (uint32_t fn : image.finiArray) {
+        if (fn && fn != 0xFFFFFFFFu) anchors.push_back({fn & ~1u, (fn & 1u) != 0});
+    }
+    for (const auto& kv : image.pltStubMap) {
+        anchors.push_back({kv.first & ~3u, false});
+    }
+    std::sort(anchors.begin(), anchors.end(), [](const ModeAnchor& a, const ModeAnchor& b) {
+        return a.addr < b.addr;
+    });
+    // Deduplicate identical addresses
+    std::vector<ModeAnchor> dedupAnchors;
+    for (const auto& a : anchors) {
+        if (dedupAnchors.empty() || dedupAnchors.back().addr != a.addr) {
+            dedupAnchors.push_back(a);
+        }
+    }
 
-        bool defaultThumb = !thumbFunctions.empty();
-        auto insns = Arm32Decoder::decodeRange(ptr, range.start, range.end, defaultThumb);
-        result.stats.decodedInsns += static_cast<uint32_t>(insns.size());
-        for (const auto& insn : insns) {
-            translateInsn(insn, image, result.stats);
+    const bool globalDefaultThumb = (thumbFunctions.size() > (fnExports.size() / 2));
+
+    for (const auto& range : image.codeRanges) {
+        uint32_t curStart = range.start;
+        bool curThumb = globalDefaultThumb;
+
+        // Check if an anchor sits at or right before range.start
+        auto it = std::upper_bound(dedupAnchors.begin(), dedupAnchors.end(), curStart,
+                                   [](uint32_t v, const ModeAnchor& a) { return v < a.addr; });
+        if (it != dedupAnchors.begin()) {
+            curThumb = std::prev(it)->isThumb;
+        }
+
+        while (curStart < range.end) {
+            auto nextIt = std::upper_bound(dedupAnchors.begin(), dedupAnchors.end(), curStart,
+                                           [](uint32_t v, const ModeAnchor& a) { return v < a.addr; });
+            uint32_t nextEnd = range.end;
+            bool nextThumb = curThumb;
+            while (nextIt != dedupAnchors.end() && nextIt->addr < range.end) {
+                if (nextIt->isThumb != curThumb) {
+                    nextEnd = nextIt->addr;
+                    nextThumb = nextIt->isThumb;
+                    break;
+                }
+                ++nextIt;
+            }
+            if (nextEnd > curStart) {
+                const uint8_t* ptr = image.ptrAt(curStart, nextEnd - curStart);
+                if (ptr) {
+                    auto insns = Arm32Decoder::decodeRange(ptr, curStart, nextEnd, curThumb);
+                    result.stats.decodedInsns += static_cast<uint32_t>(insns.size());
+                    for (const auto& insn : insns) {
+                        translateInsn(insn, image, result.stats);
+                    }
+                }
+            }
+            curStart = nextEnd;
+            curThumb = nextThumb;
         }
     }
 

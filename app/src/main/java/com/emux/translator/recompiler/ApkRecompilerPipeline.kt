@@ -191,12 +191,19 @@ object ApkRecompilerPipeline {
                     recompiledFiles["lib/arm64-v8a/$libName"] = outSo
                 }
 
-                // Inject libemux_shim.so from our own arm64-v8a nativeLibraryDir
-                val shimFile = File(context.applicationInfo.nativeLibraryDir, "libemux_shim.so")
+                // Inject libemux_shim.so and libc++_shared.so from our own arm64-v8a nativeLibraryDir
+                val nativeLibDir = File(context.applicationInfo.nativeLibraryDir)
+                val shimFile = File(nativeLibDir, "libemux_shim.so")
                 if (shimFile.exists()) {
                     recompiledFiles["lib/arm64-v8a/libemux_shim.so"] = shimFile
                 } else {
-                    EmuxLogger.w(TAG, "libemux_shim.so not found in ${context.applicationInfo.nativeLibraryDir}")
+                    EmuxLogger.w(TAG, "libemux_shim.so not found in ${nativeLibDir.absolutePath}")
+                }
+                if (!recompiledFiles.containsKey("lib/arm64-v8a/libc++_shared.so")) {
+                    val cppShared = File(nativeLibDir, "libc++_shared.so")
+                    if (cppShared.exists()) {
+                        recompiledFiles["lib/arm64-v8a/libc++_shared.so"] = cppShared
+                    }
                 }
 
                 onProgress("Repackaging, patching manifest & aligning 64-bit APK...", 0.72f)
@@ -234,11 +241,11 @@ object ApkRecompilerPipeline {
                         }
                     }
 
-                    // Write all recompiled arm64-v8a .so files + libemux_shim.so as STORED with exact 4096-byte alignment
+                    // Write all recompiled arm64-v8a .so files + libemux_shim.so as STORED with exact 16KB alignment (compatible with both 4KB & 16KB page devices)
                     for ((entryName, file) in recompiledFiles) {
                         val bytes = FileInputStream(file).use { it.readBytes() }
                         zos.flush()
-                        writeStoredAligned(zos, entryName, bytes, 4096, countingOut.bytesWritten)
+                        writeStoredAligned(zos, entryName, bytes, 16384, countingOut.bytesWritten)
                     }
                 }
             }

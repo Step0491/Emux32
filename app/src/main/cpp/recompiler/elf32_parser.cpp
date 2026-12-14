@@ -352,8 +352,22 @@ bool Elf32Parser::parseMemory(const uint8_t* data, size_t size, const std::strin
                     ri.symName = allDynsyms[ri.symIndex].name;
                 }
                 if ((ri.type == kArmRelGlobDat || ri.type == kArmRelJumpSlot || ri.type == kArmRelAbs32) &&
-                    !ri.symName.empty()) {
-                    outImage.importSlotMap[ri.offset] = ri.symName;
+                    ri.symIndex < allDynsyms.size()) {
+                    const auto& sym = allDynsyms[ri.symIndex];
+                    if (sym.shndx != SHN_UNDEF && sym.value != 0) {
+                        // Defined internal symbol (e.g. C++ vtable, typeinfo, global data/fn ptr):
+                        // resolve directly inside flatImage instead of replacing with an import token!
+                        uint32_t cur = 0;
+                        if (outImage.readU32(ri.offset, cur)) {
+                            uint32_t fixed = (ri.type == kArmRelAbs32) ? (cur + sym.value) : sym.value;
+                            if (ri.offset >= outImage.minVaddr && ri.offset + 4 <= outImage.maxVaddr) {
+                                uint8_t* dst = outImage.flatImage.data() + (ri.offset - outImage.minVaddr);
+                                std::memcpy(dst, &fixed, 4);
+                            }
+                        }
+                    } else if (!ri.symName.empty()) {
+                        outImage.importSlotMap[ri.offset] = ri.symName;
+                    }
                 }
                 if (ri.type != kArmRelNone) {
                     outImage.relocations.push_back(std::move(ri));

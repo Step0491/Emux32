@@ -3,13 +3,26 @@
 #include "a64_emitter.h"
 #include "elf32_parser.h"
 
+#include <android/asset_manager.h>
+#include <android/asset_manager_jni.h>
+#include <android/configuration.h>
 #include <android/log.h>
+#include <android/looper.h>
+#include <android/native_window.h>
+#include <android/native_window_jni.h>
+#include <dirent.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <jni.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -19,6 +32,7 @@
 #include <cinttypes>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -33,14 +47,20 @@
 #define SHIM_LOGI(...) __android_log_print(ANDROID_LOG_INFO, SHIM_TAG, __VA_ARGS__)
 #define SHIM_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, SHIM_TAG, __VA_ARGS__)
 
+struct EmuxRet2 {
+    uint64_t r0;
+    uint64_t r1;
+};
+static_assert(sizeof(EmuxRet2) == 16, "EmuxRet2 must be 16 bytes for AAPCS64 X0+X1 return");
+
 extern "C" {
 void* emux_shim_get_arena();
 uint32_t emux_shim_get_thread_sp();
 void emux_shim_marshal_export_args(uint32_t exportKind, uint64_t* savedArgs4);
 void* emux_shim_lookup_target(uint32_t guestAddr);
 void emux_shim_init_module(const emux::EmuxModuleDesc* desc);
-uint64_t emux_shim_call_import(const char* symName, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint32_t guestSp);
-uint64_t emux_shim_dispatch_indirect(uint32_t targetGuestAddr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint32_t guestSp);
+EmuxRet2 emux_shim_call_import(const char* symName, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint32_t guestSp);
+EmuxRet2 emux_shim_dispatch_indirect(uint32_t targetGuestAddr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint32_t guestSp);
 int64_t emux_shim_syscall(int64_t sysno, int64_t a0, int64_t a1, int64_t a2, int64_t a3);
 }
 
@@ -56,9 +76,11 @@ constexpr uint32_t kGuestStackStride   = 0x00200000u;          // 2 MB per threa
 constexpr uint32_t kImportTokenBase    = 0x1E000000u;
 constexpr uint32_t kJniEnvTokenBase    = 0x1E400000u;
 constexpr uint32_t kJavaVmTokenBase    = 0x1E800000u;
+constexpr uint32_t kNdkHandleTokenBase = 0x1EC00000u;
 constexpr uint32_t kDlopenTokenBase    = 0x1F000000u;
 constexpr uint32_t kFileTokenBase      = 0x1F200000u;
 constexpr uint32_t kJniHandleTokenBase = 0x1F400000u;
+constexpr uint32_t kDirTokenBase       = 0x1F800000u;
 
 constexpr uint32_t kJniEnvSlotCount    = 240u;
 constexpr uint32_t kJavaVmSlotCount    = 16u;
@@ -87,15 +109,48 @@ struct PthreadRecord {
     std::thread* thr{nullptr};
 };
 
+struct RegisteredNativeMeta {
+    uint32_t guestFn32{0};
+    std::string signature;
+};
+
+struct GuestSigActionState {
+    uint32_t handler32{0};
+    uint32_t flags{0};
+};
+
 std::mutex g_arenaMutex;
 uint8_t* g_guestArenaBase = nullptr;
 
 std::mutex g_heapMutex;
 uint32_t g_heapBump = kGuestHeapStart;
 std::unordered_map<uint32_t, uint32_t> g_allocSizes;
+std::vector<std::pair<uint32_t, uint32_t>> g_freeBlocks; // (guestPtr, capBytes)
 
 std::atomic<uint32_t> g_nextThreadStackIdx{0};
 thread_local uint32_t tls_guestStackTop = 0;
+thread_local uint32_t tls_guestSpCursor = 0;
+thread_local int32_t tls_guestErrno = 0;
+
+uint32_t g_bionicStackGuardAddr = 0;
+uint32_t g_bionicCtypeAddr = 0;
+uint32_t g_bionicTolowerAddr = 0;
+uint32_t g_bionicToupperAddr = 0;
+uint32_t g_bionicSFileAddr = 0;
+uint32_t g_bionicStdinPtrAddr = 0;
+uint32_t g_bionicStdoutPtrAddr = 0;
+uint32_t g_bionicStderrPtrAddr = 0;
+uint32_t g_bionicPageSizeAddr = 0;
+uint32_t g_bionicErrnoSlotAddr = 0;
+thread_local uint32_t tls_guestErrnoPtr = 0;
+
+struct sigaction g_prevHostSigActions[64]{};
+GuestSigActionState g_guestSigHandlers[64];
+std::mutex g_signalMutex;
+
+uint8_t* g_nativeStubPage = nullptr;
+size_t g_nativeStubUsed = 0;
+std::vector<RegisteredNativeMeta*> g_nativeMetas;
 
 std::mutex g_jniMutex;
 uint32_t g_jniEnvVtable32Addr = 0;
@@ -164,17 +219,118 @@ inline uint64_t f32ToU64(float f) {
     return static_cast<uint64_t>(bits);
 }
 
+inline double u64PairToF64(uint64_t lo, uint64_t hi) {
+    uint64_t bits = (lo & 0xFFFFFFFFULL) | ((hi & 0xFFFFFFFFULL) << 32);
+    double d = 0.0;
+    std::memcpy(&d, &bits, 8);
+    return d;
+}
+
+inline EmuxRet2 ret1(uint64_t r0) {
+    return EmuxRet2{r0, 0};
+}
+
+inline EmuxRet2 ret2(uint64_t r0, uint64_t r1) {
+    return EmuxRet2{r0, r1};
+}
+
+inline EmuxRet2 f64ToRet2(double d) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &d, 8);
+    return EmuxRet2{bits & 0xFFFFFFFFULL, (bits >> 32) & 0xFFFFFFFFULL};
+}
+
+inline EmuxRet2 u64ToRet2(uint64_t v) {
+    return EmuxRet2{v & 0xFFFFFFFFULL, (v >> 32) & 0xFFFFFFFFULL};
+}
+
+inline EmuxRet2 s64ToRet2(int64_t v) {
+    uint64_t u = static_cast<uint64_t>(v);
+    return EmuxRet2{u & 0xFFFFFFFFULL, (u >> 32) & 0xFFFFFFFFULL};
+}
+
+inline uint64_t u32PairToU64(uint64_t lo, uint64_t hi) {
+    return (lo & 0xFFFFFFFFULL) | ((hi & 0xFFFFFFFFULL) << 32);
+}
+
+struct GuestSpScope {
+    uint32_t prev;
+    explicit GuestSpScope(uint32_t sp) : prev(tls_guestSpCursor) {
+        if (sp >= kGuestHeapEnd && sp < kGuestStackTopBase) {
+            tls_guestSpCursor = sp;
+        }
+    }
+    ~GuestSpScope() { tls_guestSpCursor = prev; }
+};
+
+std::mutex g_cxaGuardMutex;
+std::condition_variable g_cxaGuardCv;
+
 std::mutex g_moduleMutex;
 std::vector<RegisteredModule> g_modules;
 std::vector<DynamicJitBlock> g_jitBlocks;
+std::vector<DynamicJitBlock> g_retiredJitBlocks;
 std::unordered_map<std::string, uint32_t> g_guestExports;
 std::unordered_map<uint32_t, std::string> g_importTokens;
 std::unordered_map<std::string, uint32_t> g_importNameToToken;
 std::unordered_map<uint32_t, void*> g_dlopenHandles;
 std::unordered_map<uint32_t, FILE*> g_fileHandles;
+std::unordered_map<uint32_t, DIR*> g_dirHandles;
+std::unordered_map<uint32_t, void*> g_ndkHandles;
+std::unordered_map<void*, uint32_t> g_hostToNdk;
+std::unordered_map<void*, uint32_t> g_assetBufferCache;
+struct CriticalArrayShadow {
+    jarray arr{nullptr};
+    jsize len{0};
+    uint32_t elemSize{1};
+};
+std::unordered_map<uint32_t, CriticalArrayShadow> g_criticalArrayShadows;
 uint32_t g_nextImportId = 0;
 uint32_t g_nextDlopenId = 0;
 uint32_t g_nextFileId = 1;
+uint32_t g_nextDirId = 1;
+uint32_t g_nextNdkId = 1;
+
+uint32_t wrapNdkPtr(void* p) {
+    if (!p) return 0;
+    std::lock_guard<std::mutex> lock(g_moduleMutex);
+    auto it = g_hostToNdk.find(p);
+    if (it != g_hostToNdk.end()) return it->second;
+    uint32_t tok = kNdkHandleTokenBase + (g_nextNdkId++) * 4u;
+    g_hostToNdk[p] = tok;
+    g_ndkHandles[tok] = p;
+    return tok;
+}
+
+template <typename T>
+T unwrapNdkPtr(uint64_t val) {
+    uint32_t tok = static_cast<uint32_t>(val & 0xFFFFFFFFULL);
+    if (tok == 0) return nullptr;
+    if (tok >= kNdkHandleTokenBase && tok < kDlopenTokenBase) {
+        std::lock_guard<std::mutex> lock(g_moduleMutex);
+        auto it = g_ndkHandles.find(tok);
+        if (it != g_ndkHandles.end()) return reinterpret_cast<T>(it->second);
+    }
+    return reinterpret_cast<T>(static_cast<uintptr_t>(val));
+}
+
+uint32_t wrapDirPtr(DIR* d) {
+    if (!d) return 0;
+    std::lock_guard<std::mutex> lock(g_moduleMutex);
+    uint32_t tok = kDirTokenBase + (g_nextDirId++) * 4u;
+    g_dirHandles[tok] = d;
+    return tok;
+}
+
+DIR* unwrapDirPtr(uint64_t val) {
+    uint32_t tok = static_cast<uint32_t>(val & 0xFFFFFFFFULL);
+    if (tok >= kDirTokenBase) {
+        std::lock_guard<std::mutex> lock(g_moduleMutex);
+        auto it = g_dirHandles.find(tok);
+        if (it != g_dirHandles.end()) return it->second;
+    }
+    return nullptr;
+}
 
 uint32_t wrapFilePtr(FILE* f) {
     if (!f) return 0;
@@ -186,6 +342,11 @@ uint32_t wrapFilePtr(FILE* f) {
 
 FILE* unwrapFilePtr(uint64_t val) {
     uint32_t tok = static_cast<uint32_t>(val & 0xFFFFFFFFULL);
+    if (g_bionicSFileAddr != 0) {
+        if (tok == g_bionicSFileAddr) return stdin;
+        if (tok == g_bionicSFileAddr + 84u || tok == g_bionicSFileAddr + 152u) return stdout;
+        if (tok == g_bionicSFileAddr + 168u || tok == g_bionicSFileAddr + 304u) return stderr;
+    }
     if (tok >= kFileTokenBase && tok < kJniHandleTokenBase) {
         std::lock_guard<std::mutex> lock(g_moduleMutex);
         auto it = g_fileHandles.find(tok);
@@ -233,6 +394,14 @@ inline uint64_t readGuestArg(uint32_t idx, uint64_t a0, uint64_t a1, uint64_t a2
     }
 }
 
+inline uint64_t readGuestU64AlignedArg(uint32_t& idx, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint32_t guestSp) {
+    if (idx & 1u) idx++;
+    uint64_t lo = readGuestArg(idx, a0, a1, a2, a3, guestSp);
+    uint64_t hi = readGuestArg(idx + 1u, a0, a1, a2, a3, guestSp);
+    idx += 2u;
+    return u32PairToU64(lo, hi);
+}
+
 uint32_t internImportTokenLocked(const std::string& symName) {
     auto it = g_importNameToToken.find(symName);
     if (it != g_importNameToToken.end()) return it->second;
@@ -247,6 +416,31 @@ uint32_t guestMalloc(uint32_t size) {
     uint32_t aligned = (size + 15u) & ~15u;
     if (aligned == 0) aligned = 16u;
     std::lock_guard<std::mutex> lock(g_heapMutex);
+    // Best-fit / first-fit reuse from freed blocks to prevent 120MB guest heap exhaustion
+    size_t bestIdx = SIZE_MAX;
+    uint32_t bestCap = UINT32_MAX;
+    for (size_t i = 0; i < g_freeBlocks.size(); ++i) {
+        uint32_t cap = g_freeBlocks[i].second;
+        if (cap >= aligned && cap < bestCap) {
+            bestCap = cap;
+            bestIdx = i;
+            if (cap == aligned) break;
+        }
+    }
+    if (bestIdx != SIZE_MAX) {
+        auto blk = g_freeBlocks[bestIdx];
+        g_freeBlocks[bestIdx] = g_freeBlocks.back();
+        g_freeBlocks.pop_back();
+        if (blk.second - aligned >= 32u) {
+            uint32_t remPtr = blk.first + aligned;
+            uint32_t remCap = blk.second - aligned;
+            g_freeBlocks.emplace_back(remPtr, remCap);
+            g_allocSizes[blk.first] = aligned;
+        } else {
+            g_allocSizes[blk.first] = blk.second;
+        }
+        return blk.first;
+    }
     if (g_heapBump + aligned > kGuestHeapEnd) {
         SHIM_LOGE("Guest 32-bit heap exhausted (requested %u bytes)", size);
         return 0;
@@ -255,6 +449,18 @@ uint32_t guestMalloc(uint32_t size) {
     g_heapBump += aligned;
     g_allocSizes[ptr] = aligned;
     return ptr;
+}
+
+void guestFree(uint32_t ptr) {
+    if (ptr < kGuestHeapStart || ptr >= kGuestHeapEnd) return;
+    std::lock_guard<std::mutex> lock(g_heapMutex);
+    auto it = g_allocSizes.find(ptr);
+    if (it == g_allocSizes.end()) return;
+    uint32_t cap = it->second;
+    g_allocSizes.erase(it);
+    if (cap >= 16u) {
+        g_freeBlocks.emplace_back(ptr, cap);
+    }
 }
 
 uint32_t guestCalloc(uint32_t nmemb, uint32_t size) {
@@ -269,16 +475,23 @@ uint32_t guestCalloc(uint32_t nmemb, uint32_t size) {
 
 uint32_t guestRealloc(uint32_t oldPtr, uint32_t newSize) {
     if (oldPtr == 0) return guestMalloc(newSize);
-    if (newSize == 0) return 0;
+    if (newSize == 0) {
+        guestFree(oldPtr);
+        return 0;
+    }
     uint32_t oldSize = 0;
     {
         std::lock_guard<std::mutex> lock(g_heapMutex);
         auto it = g_allocSizes.find(oldPtr);
-        if (it != g_allocSizes.end()) oldSize = it->second;
+        if (it != g_allocSizes.end()) {
+            oldSize = it->second;
+            if (oldSize >= newSize) return oldPtr;
+        }
     }
     uint32_t newPtr = guestMalloc(newSize);
     if (newPtr && g_guestArenaBase && oldSize > 0) {
         std::memcpy(g_guestArenaBase + newPtr, g_guestArenaBase + oldPtr, std::min(oldSize, newSize));
+        guestFree(oldPtr);
     }
     return newPtr;
 }
@@ -541,14 +754,23 @@ void translateDynamicJitBuffer(uint32_t begGuest, uint32_t endGuest) {
     block.lookup = std::move(res.lookupTable);
 
     std::lock_guard<std::mutex> lock(g_moduleMutex);
+    for (auto it = g_jitBlocks.begin(); it != g_jitBlocks.end();) {
+        if (it->guestStart < endGuest && it->guestEnd > begGuest) {
+            g_retiredJitBlocks.push_back(std::move(*it));
+            it = g_jitBlocks.erase(it);
+        } else {
+            ++it;
+        }
+    }
     g_jitBlocks.push_back(std::move(block));
     SHIM_LOGI("JIT-translated runtime ARM32 block [0x%x..0x%x) -> %p (%zu A64 bytes)",
               begGuest, endGuest, execMem, res.textBytes.size());
 }
 
-uint64_t invokeGuestWithState(void* hostFn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint32_t guestSp) {
-    if (!hostFn || !g_guestArenaBase) return 0;
-    uint64_t ret = 0;
+EmuxRet2 invokeGuestWithState(void* hostFn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint32_t guestSp) {
+    if (!hostFn || !g_guestArenaBase) return ret1(0);
+    GuestSpScope spScope(guestSp);
+    EmuxRet2 ret{};
 #ifdef __aarch64__
     register uint64_t x0 asm("x0") = a0;
     register uint64_t x1 asm("x1") = a1;
@@ -564,18 +786,199 @@ uint64_t invokeGuestWithState(void* hostFn, uint64_t a0, uint64_t a1, uint64_t a
         : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
           "x14", "x15", "x17", "x30", "memory", "cc"
     );
-    ret = x0;
+    ret.r0 = x0;
+    ret.r1 = x1;
 #else
     (void)a0; (void)a1; (void)a2; (void)a3; (void)guestSp;
 #endif
     return ret;
 }
 
-uint64_t dispatchJavaVmCall(uint32_t slotIdx, uint64_t a0, uint64_t a1, uint64_t a2) {
+uint64_t emux_shim_invoke_registered_native(
+    RegisteredNativeMeta* meta,
+    uint64_t* gpr8,
+    double* fpr8,
+    uint64_t* hostStack
+) {
+    if (!meta || !gpr8 || !fpr8 || !hostStack) return 0;
+    void* target = emux_shim_lookup_target(meta->guestFn32);
+    if (!target) {
+        SHIM_LOGE("RegisterNatives trampoline: unresolved guest fn 0x%x (sig %s)",
+                  meta->guestFn32, meta->signature.c_str());
+        return 0;
+    }
+
+    uint32_t gIdx = 2; // x0 = JNIEnv*, x1 = jobject/jclass
+    uint32_t fIdx = 0; // d0..d7
+    uint32_t sIdx = 0; // overflow stack slots
+
+    std::vector<uint32_t> guestWords;
+    guestWords.reserve(16);
+    guestWords.push_back(wrapJniEnv(reinterpret_cast<JNIEnv*>(gpr8[0])));
+    guestWords.push_back(wrapJniHandle(reinterpret_cast<void*>(gpr8[1])));
+
+    const std::string& sig = meta->signature;
+    size_t pos = sig.find('(');
+    char retKind = 'V';
+    if (pos != std::string::npos) {
+        ++pos;
+        while (pos < sig.size() && sig[pos] != ')') {
+            char ch = sig[pos];
+            if (ch == 'F') {
+                uint64_t rawBits = 0;
+                if (fIdx < 8) {
+                    std::memcpy(&rawBits, &fpr8[fIdx++], 8);
+                } else {
+                    rawBits = hostStack[sIdx++];
+                }
+                guestWords.push_back(static_cast<uint32_t>(rawBits & 0xFFFFFFFFULL));
+                ++pos;
+            } else if (ch == 'D') {
+                uint64_t rawBits = 0;
+                if (fIdx < 8) {
+                    std::memcpy(&rawBits, &fpr8[fIdx++], 8);
+                } else {
+                    rawBits = hostStack[sIdx++];
+                }
+                if (guestWords.size() & 1u) guestWords.push_back(0); // AAPCS32 8-byte alignment
+                guestWords.push_back(static_cast<uint32_t>(rawBits & 0xFFFFFFFFULL));
+                guestWords.push_back(static_cast<uint32_t>((rawBits >> 32) & 0xFFFFFFFFULL));
+                ++pos;
+            } else if (ch == 'J') {
+                uint64_t rawVal = (gIdx < 8) ? gpr8[gIdx++] : hostStack[sIdx++];
+                if (guestWords.size() & 1u) guestWords.push_back(0);
+                guestWords.push_back(static_cast<uint32_t>(rawVal & 0xFFFFFFFFULL));
+                guestWords.push_back(static_cast<uint32_t>((rawVal >> 32) & 0xFFFFFFFFULL));
+                ++pos;
+            } else if (ch == 'L') {
+                uint64_t rawObj = (gIdx < 8) ? gpr8[gIdx++] : hostStack[sIdx++];
+                guestWords.push_back(wrapJniHandle(reinterpret_cast<void*>(rawObj)));
+                size_t semi = sig.find(';', pos);
+                pos = (semi != std::string::npos) ? (semi + 1) : sig.size();
+            } else if (ch == '[') {
+                uint64_t rawObj = (gIdx < 8) ? gpr8[gIdx++] : hostStack[sIdx++];
+                guestWords.push_back(wrapJniHandle(reinterpret_cast<void*>(rawObj)));
+                while (pos < sig.size() && sig[pos] == '[') ++pos;
+                if (pos < sig.size()) {
+                    if (sig[pos] == 'L') {
+                        size_t semi = sig.find(';', pos);
+                        pos = (semi != std::string::npos) ? (semi + 1) : sig.size();
+                    } else {
+                        ++pos;
+                    }
+                }
+            } else {
+                // Z, B, C, S, I
+                uint64_t rawVal = (gIdx < 8) ? gpr8[gIdx++] : hostStack[sIdx++];
+                guestWords.push_back(static_cast<uint32_t>(rawVal & 0xFFFFFFFFULL));
+                ++pos;
+            }
+        }
+        if (pos < sig.size() && sig[pos] == ')' && pos + 1 < sig.size()) {
+            retKind = sig[pos + 1];
+        }
+    }
+
+    uint32_t guestSp = emux_shim_get_thread_sp();
+    if (guestWords.size() > 4 && g_guestArenaBase) {
+        uint32_t extraCount = static_cast<uint32_t>(guestWords.size() - 4);
+        uint32_t frameBytes = (extraCount * 4u + 15u) & ~15u;
+        guestSp -= frameBytes;
+        for (uint32_t i = 0; i < extraCount; ++i) {
+            uint32_t w = guestWords[4 + i];
+            std::memcpy(g_guestArenaBase + guestSp + i * 4u, &w, 4);
+        }
+    }
+
+    uint64_t wa0 = guestWords.size() > 0 ? guestWords[0] : 0;
+    uint64_t wa1 = guestWords.size() > 1 ? guestWords[1] : 0;
+    uint64_t wa2 = guestWords.size() > 2 ? guestWords[2] : 0;
+    uint64_t wa3 = guestWords.size() > 3 ? guestWords[3] : 0;
+    EmuxRet2 gRet = invokeGuestWithState(target, wa0, wa1, wa2, wa3, guestSp);
+
+    if (retKind == 'V') return 0;
+    if (retKind == 'D') {
+        uint64_t bits = u32PairToU64(gRet.r0, gRet.r1);
+        std::memcpy(&fpr8[0], &bits, 8);
+        return bits;
+    }
+    if (retKind == 'F') {
+        uint64_t bits = gRet.r0 & 0xFFFFFFFFULL;
+        std::memcpy(&fpr8[0], &bits, 8);
+        return bits;
+    }
+    if (retKind == 'J') {
+        return u32PairToU64(gRet.r0, gRet.r1);
+    }
+    if (retKind == 'L' || retKind == '[') {
+        return reinterpret_cast<uint64_t>(unwrapJniHandle<void*>(gRet.r0));
+    }
+    return gRet.r0 & 0xFFFFFFFFULL;
+}
+
+void sealCurrentNativeStubPageLocked() {
+    if (g_nativeStubPage) {
+        mprotect(g_nativeStubPage, 4096u, PROT_READ | PROT_EXEC);
+        g_nativeStubPage = nullptr;
+        g_nativeStubUsed = 0;
+    }
+}
+
+void* createRegisteredNativeStub(uint32_t guestFn32, const char* sig) {
+    constexpr size_t kStubStride = 96u;
+    constexpr size_t kStubPageSize = 4096u;
+    std::lock_guard<std::mutex> lock(g_jniMutex);
+    if (!g_nativeStubPage || g_nativeStubUsed + kStubStride > kStubPageSize) {
+        if (g_nativeStubPage) {
+            mprotect(g_nativeStubPage, kStubPageSize, PROT_READ | PROT_EXEC);
+        }
+        void* p = mmap(nullptr, kStubPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) return nullptr;
+        g_nativeStubPage = reinterpret_cast<uint8_t*>(p);
+        g_nativeStubUsed = 0;
+    }
+
+    auto* meta = new RegisteredNativeMeta{guestFn32, sig ? std::string(sig) : std::string("()V")};
+    g_nativeMetas.push_back(meta);
+
+    uint8_t* stub = g_nativeStubPage + g_nativeStubUsed;
+    g_nativeStubUsed += kStubStride;
+
+    const uint32_t code[18] = {
+        0xA9B77BFDu, // STP X29, X30, [SP, #-144]!
+        0xA90107E0u, // STP X0, X1, [SP, #16]
+        0xA9020FE2u, // STP X2, X3, [SP, #32]
+        0xA90317E4u, // STP X4, X5, [SP, #48]
+        0xA9041FE6u, // STP X6, X7, [SP, #64]
+        0x6D0507E0u, // STP D0, D1, [SP, #80]
+        0x6D060FE2u, // STP D2, D3, [SP, #96]
+        0x6D0717E4u, // STP D4, D5, [SP, #112]
+        0x6D081FE6u, // STP D6, D7, [SP, #128]
+        0x58000120u, // LDR X0, [PC, #0x24] -> offset 0x48 (metaPtr)
+        0x910043E1u, // ADD X1, SP, #16
+        0x910143E2u, // ADD X2, SP, #80
+        0x910243E3u, // ADD X3, SP, #144
+        0x580000F0u, // LDR X16, [PC, #0x1C] -> offset 0x50 (invokeFnPtr)
+        0xD63F0200u, // BLR X16
+        0xFD402BE0u, // LDR D0, [SP, #80]
+        0xA8C97BFDu, // LDP X29, X30, [SP], #144
+        0xD65F03C0u  // RET
+    };
+    std::memcpy(stub, code, sizeof(code));
+    uint64_t metaPtr = reinterpret_cast<uint64_t>(meta);
+    uint64_t fnPtr = reinterpret_cast<uint64_t>(&emux_shim_invoke_registered_native);
+    std::memcpy(stub + 0x48, &metaPtr, 8);
+    std::memcpy(stub + 0x50, &fnPtr, 8);
+
+    __builtin___clear_cache(reinterpret_cast<char*>(stub), reinterpret_cast<char*>(stub + kStubStride));
+    return stub;
+}
+
+EmuxRet2 dispatchJavaVmCall(uint32_t slotIdx, uint64_t a0, uint64_t a1, uint64_t a2) {
     JavaVM* vm = resolveJavaVmFrom32(a0);
-    if (!vm) return static_cast<uint64_t>(JNI_ERR);
+    if (!vm) return ret1(static_cast<uint64_t>(JNI_ERR));
     switch (slotIdx) {
-        case 3: return static_cast<uint64_t>(vm->DestroyJavaVM());
+        case 3: return ret1(static_cast<uint64_t>(vm->DestroyJavaVM()));
         case 4: { // AttachCurrentThread(vm, p_env32*, thr_args)
             JNIEnv* env = nullptr;
             jint r = vm->AttachCurrentThread(&env, guestToHost(a2));
@@ -583,9 +986,9 @@ uint64_t dispatchJavaVmCall(uint32_t slotIdx, uint64_t a0, uint64_t a1, uint64_t
                 uint32_t env32 = wrapJniEnv(env);
                 std::memcpy(guestToHost(a1), &env32, 4);
             }
-            return static_cast<uint64_t>(r);
+            return ret1(static_cast<uint64_t>(r));
         }
-        case 5: return static_cast<uint64_t>(vm->DetachCurrentThread());
+        case 5: return ret1(static_cast<uint64_t>(vm->DetachCurrentThread()));
         case 6: { // GetEnv(vm, void** p_env32, jint version)
             void* envPtr = nullptr;
             jint r = vm->GetEnv(&envPtr, static_cast<jint>(a2));
@@ -593,7 +996,7 @@ uint64_t dispatchJavaVmCall(uint32_t slotIdx, uint64_t a0, uint64_t a1, uint64_t
                 uint32_t env32 = wrapJniEnv(reinterpret_cast<JNIEnv*>(envPtr));
                 std::memcpy(guestToHost(a1), &env32, 4);
             }
-            return static_cast<uint64_t>(r);
+            return ret1(static_cast<uint64_t>(r));
         }
         case 7: { // AttachCurrentThreadAsDaemon
             JNIEnv* env = nullptr;
@@ -602,25 +1005,65 @@ uint64_t dispatchJavaVmCall(uint32_t slotIdx, uint64_t a0, uint64_t a1, uint64_t
                 uint32_t env32 = wrapJniEnv(env);
                 std::memcpy(guestToHost(a1), &env32, 4);
             }
-            return static_cast<uint64_t>(r);
+            return ret1(static_cast<uint64_t>(r));
         }
-        default: return static_cast<uint64_t>(JNI_ERR);
+        default: return ret1(static_cast<uint64_t>(JNI_ERR));
     }
 }
 
-uint64_t dispatchJniEnvCall(uint32_t slotIdx, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint32_t guestSp) {
+bool isJniHandleToken(uint64_t raw) {
+    uint32_t tok = static_cast<uint32_t>(raw & 0xFFFFFFFFULL);
+    if (tok < kJniHandleTokenBase || tok >= kDirTokenBase) return false;
+    std::lock_guard<std::mutex> lock(g_jniMutex);
+    return g_handle32ToHost.find(tok) != g_handle32ToHost.end();
+}
+
+EmuxRet2 dispatchJniEnvCall(uint32_t slotIdx, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint32_t guestSp) {
     JNIEnv* env = resolveJniEnvFrom32(a0);
     if (!env) {
         SHIM_LOGE("JNIEnv32 call slot %u with invalid env token 0x%llx", slotIdx, static_cast<unsigned long long>(a0));
-        return 0;
+        return ret1(0);
     }
 
-    // Read up to 4 jvalue args from stack/regs for Call*Method helpers
-    auto collectVarJValues = [&](uint32_t startIdx) -> std::vector<jvalue> {
-        std::vector<jvalue> vals(6);
-        for (uint32_t i = 0; i < 6; ++i) {
+    // kind: 0 = variadic ..., 1 = va_list, 2 = const jvalue*
+    auto collectMethodJValues = [&](uint32_t kind, uint32_t startIdx) -> std::vector<jvalue> {
+        constexpr uint32_t kMaxArgs = 12;
+        std::vector<jvalue> vals(kMaxArgs);
+        if (kind == 2) {
+            uint32_t ptr32 = static_cast<uint32_t>(readGuestArg(startIdx, a0, a1, a2, a3, guestSp) & 0xFFFFFFFFULL);
+            if (isGuestPtr(ptr32) && g_guestArenaBase) {
+                for (uint32_t i = 0; i < kMaxArgs; ++i) {
+                    if (ptr32 + (i + 1u) * 8u > kGuestStackTopBase) break;
+                    uint64_t raw = 0;
+                    std::memcpy(&raw, g_guestArenaBase + ptr32 + i * 8u, 8);
+                    if ((raw >> 32) == 0 && isJniHandleToken(raw)) {
+                        vals[i].l = unwrapJniHandle<jobject>(raw);
+                    } else {
+                        vals[i].j = static_cast<jlong>(raw);
+                    }
+                }
+            }
+            return vals;
+        }
+        if (kind == 1) {
+            uint32_t ap32 = static_cast<uint32_t>(readGuestArg(startIdx, a0, a1, a2, a3, guestSp) & 0xFFFFFFFFULL);
+            if (isGuestPtr(ap32) && g_guestArenaBase) {
+                for (uint32_t i = 0; i < kMaxArgs; ++i) {
+                    if (ap32 + (i + 1u) * 4u > kGuestStackTopBase) break;
+                    uint32_t w = 0;
+                    std::memcpy(&w, g_guestArenaBase + ap32 + i * 4u, 4);
+                    if (isJniHandleToken(w)) {
+                        vals[i].l = unwrapJniHandle<jobject>(w);
+                    } else {
+                        vals[i].j = static_cast<jlong>(w);
+                    }
+                }
+            }
+            return vals;
+        }
+        for (uint32_t i = 0; i < kMaxArgs; ++i) {
             uint64_t raw = readGuestArg(startIdx + i, a0, a1, a2, a3, guestSp);
-            if (static_cast<uint32_t>(raw) >= kJniHandleTokenBase) {
+            if (isJniHandleToken(raw)) {
                 vals[i].l = unwrapJniHandle<jobject>(raw);
             } else {
                 vals[i].j = static_cast<jlong>(raw);
@@ -629,97 +1072,209 @@ uint64_t dispatchJniEnvCall(uint32_t slotIdx, uint64_t a0, uint64_t a1, uint64_t
         return vals;
     };
 
+    if (slotIdx >= 34 && slotIdx <= 63) {
+        uint32_t family = (slotIdx - 34u) / 3u;
+        uint32_t kind = (slotIdx - 34u) % 3u;
+        auto vals = collectMethodJValues(kind, 3);
+        jobject obj = unwrapJniHandle<jobject>(a1);
+        jmethodID mid = unwrapJniHandle<jmethodID>(a2);
+        switch (family) {
+            case 0: return ret1(wrapJniHandle(env->CallObjectMethodA(obj, mid, vals.data())));
+            case 1: return ret1(static_cast<uint64_t>(env->CallBooleanMethodA(obj, mid, vals.data())));
+            case 2: return ret1(static_cast<uint64_t>(static_cast<uint8_t>(env->CallByteMethodA(obj, mid, vals.data()))));
+            case 3: return ret1(static_cast<uint64_t>(env->CallCharMethodA(obj, mid, vals.data())));
+            case 4: return ret1(static_cast<uint64_t>(static_cast<uint16_t>(env->CallShortMethodA(obj, mid, vals.data()))));
+            case 5: return ret1(static_cast<uint64_t>(static_cast<uint32_t>(env->CallIntMethodA(obj, mid, vals.data()))));
+            case 6: return s64ToRet2(env->CallLongMethodA(obj, mid, vals.data()));
+            case 7: return ret1(f32ToU64(env->CallFloatMethodA(obj, mid, vals.data())));
+            case 8: return f64ToRet2(env->CallDoubleMethodA(obj, mid, vals.data()));
+            case 9: env->CallVoidMethodA(obj, mid, vals.data()); return ret1(0);
+        }
+    }
+
+    if (slotIdx >= 64 && slotIdx <= 93) {
+        uint32_t family = (slotIdx - 64u) / 3u;
+        uint32_t kind = (slotIdx - 64u) % 3u;
+        auto vals = collectMethodJValues(kind, 4); // Nonvirtual has jclass at a2, mid at a3!
+        jobject obj = unwrapJniHandle<jobject>(a1);
+        jclass cls = unwrapJniHandle<jclass>(a2);
+        jmethodID mid = unwrapJniHandle<jmethodID>(a3);
+        switch (family) {
+            case 0: return ret1(wrapJniHandle(env->CallNonvirtualObjectMethodA(obj, cls, mid, vals.data())));
+            case 1: return ret1(static_cast<uint64_t>(env->CallNonvirtualBooleanMethodA(obj, cls, mid, vals.data())));
+            case 2: return ret1(static_cast<uint64_t>(static_cast<uint8_t>(env->CallNonvirtualByteMethodA(obj, cls, mid, vals.data()))));
+            case 3: return ret1(static_cast<uint64_t>(env->CallNonvirtualCharMethodA(obj, cls, mid, vals.data())));
+            case 4: return ret1(static_cast<uint64_t>(static_cast<uint16_t>(env->CallNonvirtualShortMethodA(obj, cls, mid, vals.data()))));
+            case 5: return ret1(static_cast<uint64_t>(static_cast<uint32_t>(env->CallNonvirtualIntMethodA(obj, cls, mid, vals.data()))));
+            case 6: return s64ToRet2(env->CallNonvirtualLongMethodA(obj, cls, mid, vals.data()));
+            case 7: return ret1(f32ToU64(env->CallNonvirtualFloatMethodA(obj, cls, mid, vals.data())));
+            case 8: return f64ToRet2(env->CallNonvirtualDoubleMethodA(obj, cls, mid, vals.data()));
+            case 9: env->CallNonvirtualVoidMethodA(obj, cls, mid, vals.data()); return ret1(0);
+        }
+    }
+
+    if (slotIdx >= 114 && slotIdx <= 143) {
+        uint32_t family = (slotIdx - 114u) / 3u;
+        uint32_t kind = (slotIdx - 114u) % 3u;
+        auto vals = collectMethodJValues(kind, 3);
+        jclass cls = unwrapJniHandle<jclass>(a1);
+        jmethodID mid = unwrapJniHandle<jmethodID>(a2);
+        switch (family) {
+            case 0: return ret1(wrapJniHandle(env->CallStaticObjectMethodA(cls, mid, vals.data())));
+            case 1: return ret1(static_cast<uint64_t>(env->CallStaticBooleanMethodA(cls, mid, vals.data())));
+            case 2: return ret1(static_cast<uint64_t>(static_cast<uint8_t>(env->CallStaticByteMethodA(cls, mid, vals.data()))));
+            case 3: return ret1(static_cast<uint64_t>(env->CallStaticCharMethodA(cls, mid, vals.data())));
+            case 4: return ret1(static_cast<uint64_t>(static_cast<uint16_t>(env->CallStaticShortMethodA(cls, mid, vals.data()))));
+            case 5: return ret1(static_cast<uint64_t>(static_cast<uint32_t>(env->CallStaticIntMethodA(cls, mid, vals.data()))));
+            case 6: return s64ToRet2(env->CallStaticLongMethodA(cls, mid, vals.data()));
+            case 7: return ret1(f32ToU64(env->CallStaticFloatMethodA(cls, mid, vals.data())));
+            case 8: return f64ToRet2(env->CallStaticDoubleMethodA(cls, mid, vals.data()));
+            case 9: env->CallStaticVoidMethodA(cls, mid, vals.data()); return ret1(0);
+        }
+    }
+
     switch (slotIdx) {
-        case 4:  return static_cast<uint64_t>(env->GetVersion());
-        case 6:  return wrapJniHandle(env->FindClass(reinterpret_cast<const char*>(guestToHost(a1))));
-        case 10: return wrapJniHandle(env->GetSuperclass(unwrapJniHandle<jclass>(a1)));
-        case 11: return static_cast<uint64_t>(env->IsAssignableFrom(unwrapJniHandle<jclass>(a1), unwrapJniHandle<jclass>(a2)));
-        case 13: return static_cast<uint64_t>(env->Throw(unwrapJniHandle<jthrowable>(a1)));
-        case 14: return static_cast<uint64_t>(env->ThrowNew(unwrapJniHandle<jclass>(a1), reinterpret_cast<const char*>(guestToHost(a2))));
-        case 15: return wrapJniHandle(env->ExceptionOccurred());
-        case 16: env->ExceptionDescribe(); return 0;
-        case 17: env->ExceptionClear(); return 0;
-        case 19: return static_cast<uint64_t>(env->PushLocalFrame(static_cast<jint>(a1)));
-        case 20: return wrapJniHandle(env->PopLocalFrame(unwrapJniHandle<jobject>(a1)));
-        case 21: return wrapJniHandle(env->NewGlobalRef(unwrapJniHandle<jobject>(a1)));
-        case 22: env->DeleteGlobalRef(unwrapJniHandle<jobject>(a1)); return 0;
-        case 23: env->DeleteLocalRef(unwrapJniHandle<jobject>(a1)); return 0;
-        case 24: return static_cast<uint64_t>(env->IsSameObject(unwrapJniHandle<jobject>(a1), unwrapJniHandle<jobject>(a2)));
-        case 25: return wrapJniHandle(env->NewLocalRef(unwrapJniHandle<jobject>(a1)));
-        case 26: return static_cast<uint64_t>(env->EnsureLocalCapacity(static_cast<jint>(a1)));
-        case 27: return wrapJniHandle(env->AllocObject(unwrapJniHandle<jclass>(a1)));
+        case 4:  return ret1(static_cast<uint64_t>(env->GetVersion()));
+        case 5: {
+            uint64_t bufArg = readGuestArg(3, a0, a1, a2, a3, guestSp);
+            uint64_t lenArg = readGuestArg(4, a0, a1, a2, a3, guestSp);
+            return ret1(wrapJniHandle(env->DefineClass(
+                reinterpret_cast<const char*>(guestToHost(a1)),
+                unwrapJniHandle<jobject>(a2),
+                reinterpret_cast<const jbyte*>(guestToHost(bufArg)),
+                static_cast<jsize>(lenArg)
+            )));
+        }
+        case 6:  return ret1(wrapJniHandle(env->FindClass(reinterpret_cast<const char*>(guestToHost(a1)))));
+        case 7:  return ret1(wrapJniHandle(env->FromReflectedMethod(unwrapJniHandle<jobject>(a1))));
+        case 8:  return ret1(wrapJniHandle(env->FromReflectedField(unwrapJniHandle<jobject>(a1))));
+        case 9:  return ret1(wrapJniHandle(env->ToReflectedMethod(unwrapJniHandle<jclass>(a1), unwrapJniHandle<jmethodID>(a2), static_cast<jboolean>(a3))));
+        case 10: return ret1(wrapJniHandle(env->GetSuperclass(unwrapJniHandle<jclass>(a1))));
+        case 11: return ret1(static_cast<uint64_t>(env->IsAssignableFrom(unwrapJniHandle<jclass>(a1), unwrapJniHandle<jclass>(a2))));
+        case 12: return ret1(wrapJniHandle(env->ToReflectedField(unwrapJniHandle<jclass>(a1), unwrapJniHandle<jfieldID>(a2), static_cast<jboolean>(a3))));
+        case 13: return ret1(static_cast<uint64_t>(env->Throw(unwrapJniHandle<jthrowable>(a1))));
+        case 14: return ret1(static_cast<uint64_t>(env->ThrowNew(unwrapJniHandle<jclass>(a1), reinterpret_cast<const char*>(guestToHost(a2)))));
+        case 15: return ret1(wrapJniHandle(env->ExceptionOccurred()));
+        case 16: env->ExceptionDescribe(); return ret1(0);
+        case 17: env->ExceptionClear(); return ret1(0);
+        case 18: env->FatalError(reinterpret_cast<const char*>(guestToHost(a1))); return ret1(0);
+        case 19: return ret1(static_cast<uint64_t>(env->PushLocalFrame(static_cast<jint>(a1))));
+        case 20: return ret1(wrapJniHandle(env->PopLocalFrame(unwrapJniHandle<jobject>(a1))));
+        case 21: return ret1(wrapJniHandle(env->NewGlobalRef(unwrapJniHandle<jobject>(a1))));
+        case 22: env->DeleteGlobalRef(unwrapJniHandle<jobject>(a1)); return ret1(0);
+        case 23: env->DeleteLocalRef(unwrapJniHandle<jobject>(a1)); return ret1(0);
+        case 24: return ret1(static_cast<uint64_t>(env->IsSameObject(unwrapJniHandle<jobject>(a1), unwrapJniHandle<jobject>(a2))));
+        case 25: return ret1(wrapJniHandle(env->NewLocalRef(unwrapJniHandle<jobject>(a1))));
+        case 26: return ret1(static_cast<uint64_t>(env->EnsureLocalCapacity(static_cast<jint>(a1))));
+        case 27: return ret1(wrapJniHandle(env->AllocObject(unwrapJniHandle<jclass>(a1))));
         case 28: case 29: case 30: {
-            auto vals = collectVarJValues(3);
-            return wrapJniHandle(env->NewObjectA(unwrapJniHandle<jclass>(a1), unwrapJniHandle<jmethodID>(a2), vals.data()));
+            auto vals = collectMethodJValues(slotIdx - 28u, 3);
+            return ret1(wrapJniHandle(env->NewObjectA(unwrapJniHandle<jclass>(a1), unwrapJniHandle<jmethodID>(a2), vals.data())));
         }
-        case 31: return wrapJniHandle(env->GetObjectClass(unwrapJniHandle<jobject>(a1)));
-        case 32: return static_cast<uint64_t>(env->IsInstanceOf(unwrapJniHandle<jobject>(a1), unwrapJniHandle<jclass>(a2)));
-        case 33: return wrapJniHandle(env->GetMethodID(
+        case 31: return ret1(wrapJniHandle(env->GetObjectClass(unwrapJniHandle<jobject>(a1))));
+        case 32: return ret1(static_cast<uint64_t>(env->IsInstanceOf(unwrapJniHandle<jobject>(a1), unwrapJniHandle<jclass>(a2))));
+        case 33: return ret1(wrapJniHandle(env->GetMethodID(
             unwrapJniHandle<jclass>(a1),
             reinterpret_cast<const char*>(guestToHost(a2)),
             reinterpret_cast<const char*>(guestToHost(a3))
-        ));
-        case 34: case 35: case 36: {
-            auto vals = collectVarJValues(3);
-            return wrapJniHandle(env->CallObjectMethodA(unwrapJniHandle<jobject>(a1), unwrapJniHandle<jmethodID>(a2), vals.data()));
-        }
-        case 37: case 38: case 39: {
-            auto vals = collectVarJValues(3);
-            return static_cast<uint64_t>(env->CallBooleanMethodA(unwrapJniHandle<jobject>(a1), unwrapJniHandle<jmethodID>(a2), vals.data()));
-        }
-        case 49: case 50: case 51: {
-            auto vals = collectVarJValues(3);
-            return static_cast<uint64_t>(env->CallIntMethodA(unwrapJniHandle<jobject>(a1), unwrapJniHandle<jmethodID>(a2), vals.data()));
-        }
-        case 61: case 62: case 63: {
-            auto vals = collectVarJValues(3);
-            env->CallVoidMethodA(unwrapJniHandle<jobject>(a1), unwrapJniHandle<jmethodID>(a2), vals.data());
-            return 0;
-        }
-        case 94: return wrapJniHandle(env->GetFieldID(
+        )));
+        case 94: return ret1(wrapJniHandle(env->GetFieldID(
             unwrapJniHandle<jclass>(a1),
             reinterpret_cast<const char*>(guestToHost(a2)),
             reinterpret_cast<const char*>(guestToHost(a3))
-        ));
-        case 95:  return wrapJniHandle(env->GetObjectField(unwrapJniHandle<jobject>(a1), unwrapJniHandle<jfieldID>(a2)));
-        case 100: return static_cast<uint64_t>(env->GetIntField(unwrapJniHandle<jobject>(a1), unwrapJniHandle<jfieldID>(a2)));
-        case 104: env->SetObjectField(unwrapJniHandle<jobject>(a1), unwrapJniHandle<jfieldID>(a2), unwrapJniHandle<jobject>(a3)); return 0;
-        case 109: env->SetIntField(unwrapJniHandle<jobject>(a1), unwrapJniHandle<jfieldID>(a2), static_cast<jint>(a3)); return 0;
-        case 113: return wrapJniHandle(env->GetStaticMethodID(
+        )));
+        case 95:  return ret1(wrapJniHandle(env->GetObjectField(unwrapJniHandle<jobject>(a1), unwrapJniHandle<jfieldID>(a2))));
+        case 96:  return ret1(static_cast<uint64_t>(env->GetBooleanField(unwrapJniHandle<jobject>(a1), unwrapJniHandle<jfieldID>(a2))));
+        case 97:  return ret1(static_cast<uint64_t>(static_cast<uint8_t>(env->GetByteField(unwrapJniHandle<jobject>(a1), unwrapJniHandle<jfieldID>(a2)))));
+        case 98:  return ret1(static_cast<uint64_t>(env->GetCharField(unwrapJniHandle<jobject>(a1), unwrapJniHandle<jfieldID>(a2))));
+        case 99:  return ret1(static_cast<uint64_t>(static_cast<uint16_t>(env->GetShortField(unwrapJniHandle<jobject>(a1), unwrapJniHandle<jfieldID>(a2)))));
+        case 100: return ret1(static_cast<uint64_t>(static_cast<uint32_t>(env->GetIntField(unwrapJniHandle<jobject>(a1), unwrapJniHandle<jfieldID>(a2)))));
+        case 101: return s64ToRet2(env->GetLongField(unwrapJniHandle<jobject>(a1), unwrapJniHandle<jfieldID>(a2)));
+        case 102: return ret1(f32ToU64(env->GetFloatField(unwrapJniHandle<jobject>(a1), unwrapJniHandle<jfieldID>(a2))));
+        case 103: return f64ToRet2(env->GetDoubleField(unwrapJniHandle<jobject>(a1), unwrapJniHandle<jfieldID>(a2)));
+        case 104: env->SetObjectField(unwrapJniHandle<jobject>(a1), unwrapJniHandle<jfieldID>(a2), unwrapJniHandle<jobject>(a3)); return ret1(0);
+        case 105: env->SetBooleanField(unwrapJniHandle<jobject>(a1), unwrapJniHandle<jfieldID>(a2), static_cast<jboolean>(a3)); return ret1(0);
+        case 106: env->SetByteField(unwrapJniHandle<jobject>(a1), unwrapJniHandle<jfieldID>(a2), static_cast<jbyte>(a3)); return ret1(0);
+        case 107: env->SetCharField(unwrapJniHandle<jobject>(a1), unwrapJniHandle<jfieldID>(a2), static_cast<jchar>(a3)); return ret1(0);
+        case 108: env->SetShortField(unwrapJniHandle<jobject>(a1), unwrapJniHandle<jfieldID>(a2), static_cast<jshort>(a3)); return ret1(0);
+        case 109: env->SetIntField(unwrapJniHandle<jobject>(a1), unwrapJniHandle<jfieldID>(a2), static_cast<jint>(a3)); return ret1(0);
+        case 110: {
+            uint32_t idx = 3;
+            uint64_t val = readGuestU64AlignedArg(idx, a0, a1, a2, a3, guestSp);
+            env->SetLongField(unwrapJniHandle<jobject>(a1), unwrapJniHandle<jfieldID>(a2), static_cast<jlong>(val));
+            return ret1(0);
+        }
+        case 111: env->SetFloatField(unwrapJniHandle<jobject>(a1), unwrapJniHandle<jfieldID>(a2), u32ToF32(a3)); return ret1(0);
+        case 112: {
+            uint32_t idx = 3;
+            uint64_t lo = readGuestArg(idx, a0, a1, a2, a3, guestSp);
+            if (idx & 1u) { lo = readGuestArg(++idx, a0, a1, a2, a3, guestSp); }
+            uint64_t hi = readGuestArg(idx + 1u, a0, a1, a2, a3, guestSp);
+            env->SetDoubleField(unwrapJniHandle<jobject>(a1), unwrapJniHandle<jfieldID>(a2), u64PairToF64(lo, hi));
+            return ret1(0);
+        }
+        case 113: return ret1(wrapJniHandle(env->GetStaticMethodID(
             unwrapJniHandle<jclass>(a1),
             reinterpret_cast<const char*>(guestToHost(a2)),
             reinterpret_cast<const char*>(guestToHost(a3))
-        ));
-        case 114: case 115: case 116: {
-            auto vals = collectVarJValues(3);
-            return wrapJniHandle(env->CallStaticObjectMethodA(unwrapJniHandle<jclass>(a1), unwrapJniHandle<jmethodID>(a2), vals.data()));
-        }
-        case 117: case 118: case 119: {
-            auto vals = collectVarJValues(3);
-            return static_cast<uint64_t>(env->CallStaticBooleanMethodA(unwrapJniHandle<jclass>(a1), unwrapJniHandle<jmethodID>(a2), vals.data()));
-        }
-        case 129: case 130: case 131: {
-            auto vals = collectVarJValues(3);
-            return static_cast<uint64_t>(env->CallStaticIntMethodA(unwrapJniHandle<jclass>(a1), unwrapJniHandle<jmethodID>(a2), vals.data()));
-        }
-        case 141: case 142: case 143: {
-            auto vals = collectVarJValues(3);
-            env->CallStaticVoidMethodA(unwrapJniHandle<jclass>(a1), unwrapJniHandle<jmethodID>(a2), vals.data());
-            return 0;
-        }
-        case 144: return wrapJniHandle(env->GetStaticFieldID(
+        )));
+        case 144: return ret1(wrapJniHandle(env->GetStaticFieldID(
             unwrapJniHandle<jclass>(a1),
             reinterpret_cast<const char*>(guestToHost(a2)),
             reinterpret_cast<const char*>(guestToHost(a3))
-        ));
-        case 145: return wrapJniHandle(env->GetStaticObjectField(unwrapJniHandle<jclass>(a1), unwrapJniHandle<jfieldID>(a2)));
-        case 150: return static_cast<uint64_t>(env->GetStaticIntField(unwrapJniHandle<jclass>(a1), unwrapJniHandle<jfieldID>(a2)));
-        case 167: return wrapJniHandle(env->NewStringUTF(reinterpret_cast<const char*>(guestToHost(a1))));
-        case 168: return static_cast<uint64_t>(env->GetStringUTFLength(unwrapJniHandle<jstring>(a1)));
+        )));
+        case 145: return ret1(wrapJniHandle(env->GetStaticObjectField(unwrapJniHandle<jclass>(a1), unwrapJniHandle<jfieldID>(a2))));
+        case 146: return ret1(static_cast<uint64_t>(env->GetStaticBooleanField(unwrapJniHandle<jclass>(a1), unwrapJniHandle<jfieldID>(a2))));
+        case 147: return ret1(static_cast<uint64_t>(static_cast<uint8_t>(env->GetStaticByteField(unwrapJniHandle<jclass>(a1), unwrapJniHandle<jfieldID>(a2)))));
+        case 148: return ret1(static_cast<uint64_t>(env->GetStaticCharField(unwrapJniHandle<jclass>(a1), unwrapJniHandle<jfieldID>(a2))));
+        case 149: return ret1(static_cast<uint64_t>(static_cast<uint16_t>(env->GetStaticShortField(unwrapJniHandle<jclass>(a1), unwrapJniHandle<jfieldID>(a2)))));
+        case 150: return ret1(static_cast<uint64_t>(static_cast<uint32_t>(env->GetStaticIntField(unwrapJniHandle<jclass>(a1), unwrapJniHandle<jfieldID>(a2)))));
+        case 151: return s64ToRet2(env->GetStaticLongField(unwrapJniHandle<jclass>(a1), unwrapJniHandle<jfieldID>(a2)));
+        case 152: return ret1(f32ToU64(env->GetStaticFloatField(unwrapJniHandle<jclass>(a1), unwrapJniHandle<jfieldID>(a2))));
+        case 153: return f64ToRet2(env->GetStaticDoubleField(unwrapJniHandle<jclass>(a1), unwrapJniHandle<jfieldID>(a2)));
+        case 154: env->SetStaticObjectField(unwrapJniHandle<jclass>(a1), unwrapJniHandle<jfieldID>(a2), unwrapJniHandle<jobject>(a3)); return ret1(0);
+        case 155: env->SetStaticBooleanField(unwrapJniHandle<jclass>(a1), unwrapJniHandle<jfieldID>(a2), static_cast<jboolean>(a3)); return ret1(0);
+        case 156: env->SetStaticByteField(unwrapJniHandle<jclass>(a1), unwrapJniHandle<jfieldID>(a2), static_cast<jbyte>(a3)); return ret1(0);
+        case 157: env->SetStaticCharField(unwrapJniHandle<jclass>(a1), unwrapJniHandle<jfieldID>(a2), static_cast<jchar>(a3)); return ret1(0);
+        case 158: env->SetStaticShortField(unwrapJniHandle<jclass>(a1), unwrapJniHandle<jfieldID>(a2), static_cast<jshort>(a3)); return ret1(0);
+        case 159: env->SetStaticIntField(unwrapJniHandle<jclass>(a1), unwrapJniHandle<jfieldID>(a2), static_cast<jint>(a3)); return ret1(0);
+        case 160: {
+            uint32_t idx = 3;
+            uint64_t val = readGuestU64AlignedArg(idx, a0, a1, a2, a3, guestSp);
+            env->SetStaticLongField(unwrapJniHandle<jclass>(a1), unwrapJniHandle<jfieldID>(a2), static_cast<jlong>(val));
+            return ret1(0);
+        }
+        case 161: env->SetStaticFloatField(unwrapJniHandle<jclass>(a1), unwrapJniHandle<jfieldID>(a2), u32ToF32(a3)); return ret1(0);
+        case 162: {
+            uint32_t idx = 3;
+            uint64_t lo = readGuestArg(idx, a0, a1, a2, a3, guestSp);
+            if (idx & 1u) lo = readGuestArg(++idx, a0, a1, a2, a3, guestSp);
+            uint64_t hi = readGuestArg(idx + 1u, a0, a1, a2, a3, guestSp);
+            env->SetStaticDoubleField(unwrapJniHandle<jclass>(a1), unwrapJniHandle<jfieldID>(a2), u64PairToF64(lo, hi));
+            return ret1(0);
+        }
+        case 163: return ret1(wrapJniHandle(env->NewString(reinterpret_cast<const jchar*>(guestToHost(a1)), static_cast<jsize>(a2))));
+        case 164: return ret1(static_cast<uint64_t>(env->GetStringLength(unwrapJniHandle<jstring>(a1))));
+        case 165: {
+            jstring s = unwrapJniHandle<jstring>(a1);
+            jsize len = env->GetStringLength(s);
+            uint32_t gPtr = guestMalloc(static_cast<uint32_t>(len + 1) * 2u);
+            if (gPtr && g_guestArenaBase && len > 0) {
+                env->GetStringRegion(s, 0, len, reinterpret_cast<jchar*>(g_guestArenaBase + gPtr));
+            }
+            if (isGuestPtr(a2)) {
+                jboolean one = JNI_TRUE;
+                std::memcpy(guestToHost(a2), &one, 1);
+            }
+            return ret1(gPtr);
+        }
+        case 166: guestFree(static_cast<uint32_t>(a2)); return ret1(0);
+        case 167: return ret1(wrapJniHandle(env->NewStringUTF(reinterpret_cast<const char*>(guestToHost(a1)))));
+        case 168: return ret1(static_cast<uint64_t>(env->GetStringUTFLength(unwrapJniHandle<jstring>(a1))));
         case 169: {
             jboolean isCopy = JNI_FALSE;
             const char* utf = env->GetStringUTFChars(unwrapJniHandle<jstring>(a1), &isCopy);
-            if (!utf) return 0;
+            if (!utf) return ret1(0);
             uint32_t gPtr = copyHostStrToGuest(utf);
             if (gPtr && isGuestPtr(a2)) {
                 jboolean one = JNI_TRUE;
@@ -727,7 +1282,7 @@ uint64_t dispatchJniEnvCall(uint32_t slotIdx, uint64_t a0, uint64_t a1, uint64_t
             }
             std::lock_guard<std::mutex> lock(g_jniMutex);
             g_utfStringShadowToHost[gPtr] = utf;
-            return gPtr;
+            return ret1(gPtr);
         }
         case 170: {
             uint32_t gPtr = static_cast<uint32_t>(a2 & 0xFFFFFFFFULL);
@@ -741,41 +1296,131 @@ uint64_t dispatchJniEnvCall(uint32_t slotIdx, uint64_t a0, uint64_t a1, uint64_t
                 }
             }
             if (hostUtf) env->ReleaseStringUTFChars(unwrapJniHandle<jstring>(a1), hostUtf);
-            return 0;
+            guestFree(gPtr);
+            return ret1(0);
         }
-        case 171: return static_cast<uint64_t>(env->GetArrayLength(unwrapJniHandle<jarray>(a1)));
-        case 172: return wrapJniHandle(env->NewObjectArray(static_cast<jsize>(a1), unwrapJniHandle<jclass>(a2), unwrapJniHandle<jobject>(a3)));
-        case 173: return wrapJniHandle(env->GetObjectArrayElement(unwrapJniHandle<jobjectArray>(a1), static_cast<jsize>(a2)));
-        case 174: env->SetObjectArrayElement(unwrapJniHandle<jobjectArray>(a1), static_cast<jsize>(a2), unwrapJniHandle<jobject>(a3)); return 0;
-        case 199: case 200: { // GetBooleanArrayRegion / GetByteArrayRegion
-            uint64_t bufArg = readGuestArg(4, a0, a1, a2, a3, guestSp);
-            env->GetByteArrayRegion(unwrapJniHandle<jbyteArray>(a1), static_cast<jsize>(a2), static_cast<jsize>(a3),
-                                    reinterpret_cast<jbyte*>(guestToHost(bufArg)));
-            return 0;
+        case 171: return ret1(static_cast<uint64_t>(env->GetArrayLength(unwrapJniHandle<jarray>(a1))));
+        case 172: return ret1(wrapJniHandle(env->NewObjectArray(static_cast<jsize>(a1), unwrapJniHandle<jclass>(a2), unwrapJniHandle<jobject>(a3))));
+        case 173: return ret1(wrapJniHandle(env->GetObjectArrayElement(unwrapJniHandle<jobjectArray>(a1), static_cast<jsize>(a2))));
+        case 174: env->SetObjectArrayElement(unwrapJniHandle<jobjectArray>(a1), static_cast<jsize>(a2), unwrapJniHandle<jobject>(a3)); return ret1(0);
+        case 175: return ret1(wrapJniHandle(env->NewBooleanArray(static_cast<jsize>(a1))));
+        case 176: return ret1(wrapJniHandle(env->NewByteArray(static_cast<jsize>(a1))));
+        case 177: return ret1(wrapJniHandle(env->NewCharArray(static_cast<jsize>(a1))));
+        case 178: return ret1(wrapJniHandle(env->NewShortArray(static_cast<jsize>(a1))));
+        case 179: return ret1(wrapJniHandle(env->NewIntArray(static_cast<jsize>(a1))));
+        case 180: return ret1(wrapJniHandle(env->NewLongArray(static_cast<jsize>(a1))));
+        case 181: return ret1(wrapJniHandle(env->NewFloatArray(static_cast<jsize>(a1))));
+        case 182: return ret1(wrapJniHandle(env->NewDoubleArray(static_cast<jsize>(a1))));
+        case 183: case 184: case 185: case 186: case 187: case 188: case 189: case 190: {
+            jarray arr = unwrapJniHandle<jarray>(a1);
+            jsize len = arr ? env->GetArrayLength(arr) : 0;
+            static constexpr uint32_t kElemSizes[8] = {1, 1, 2, 2, 4, 8, 4, 8};
+            uint32_t elemSz = kElemSizes[slotIdx - 183u];
+            uint32_t gPtr = guestMalloc(std::max<uint32_t>(16u, static_cast<uint32_t>(len) * elemSz));
+            if (gPtr && g_guestArenaBase && len > 0) {
+                void* dst = g_guestArenaBase + gPtr;
+                switch (slotIdx) {
+                    case 183: env->GetBooleanArrayRegion(reinterpret_cast<jbooleanArray>(arr), 0, len, reinterpret_cast<jboolean*>(dst)); break;
+                    case 184: env->GetByteArrayRegion(reinterpret_cast<jbyteArray>(arr), 0, len, reinterpret_cast<jbyte*>(dst)); break;
+                    case 185: env->GetCharArrayRegion(reinterpret_cast<jcharArray>(arr), 0, len, reinterpret_cast<jchar*>(dst)); break;
+                    case 186: env->GetShortArrayRegion(reinterpret_cast<jshortArray>(arr), 0, len, reinterpret_cast<jshort*>(dst)); break;
+                    case 187: env->GetIntArrayRegion(reinterpret_cast<jintArray>(arr), 0, len, reinterpret_cast<jint*>(dst)); break;
+                    case 188: env->GetLongArrayRegion(reinterpret_cast<jlongArray>(arr), 0, len, reinterpret_cast<jlong*>(dst)); break;
+                    case 189: env->GetFloatArrayRegion(reinterpret_cast<jfloatArray>(arr), 0, len, reinterpret_cast<jfloat*>(dst)); break;
+                    case 190: env->GetDoubleArrayRegion(reinterpret_cast<jdoubleArray>(arr), 0, len, reinterpret_cast<jdouble*>(dst)); break;
+                }
+            }
+            if (isGuestPtr(a2)) {
+                jboolean one = JNI_TRUE;
+                std::memcpy(guestToHost(a2), &one, 1);
+            }
+            return ret1(gPtr);
         }
-        case 208: { // SetByteArrayRegion
-            uint64_t bufArg = readGuestArg(4, a0, a1, a2, a3, guestSp);
-            env->SetByteArrayRegion(unwrapJniHandle<jbyteArray>(a1), static_cast<jsize>(a2), static_cast<jsize>(a3),
-                                    reinterpret_cast<const jbyte*>(guestToHost(bufArg)));
-            return 0;
+        case 191: case 192: case 193: case 194: case 195: case 196: case 197: case 198: {
+            jarray arr = unwrapJniHandle<jarray>(a1);
+            uint32_t gPtr = static_cast<uint32_t>(a2 & 0xFFFFFFFFULL);
+            jint mode = static_cast<jint>(a3);
+            if (arr && isGuestPtr(gPtr) && mode != JNI_ABORT) {
+                jsize len = env->GetArrayLength(arr);
+                const void* src = g_guestArenaBase + gPtr;
+                if (len > 0) {
+                    switch (slotIdx) {
+                        case 191: env->SetBooleanArrayRegion(reinterpret_cast<jbooleanArray>(arr), 0, len, reinterpret_cast<const jboolean*>(src)); break;
+                        case 192: env->SetByteArrayRegion(reinterpret_cast<jbyteArray>(arr), 0, len, reinterpret_cast<const jbyte*>(src)); break;
+                        case 193: env->SetCharArrayRegion(reinterpret_cast<jcharArray>(arr), 0, len, reinterpret_cast<const jchar*>(src)); break;
+                        case 194: env->SetShortArrayRegion(reinterpret_cast<jshortArray>(arr), 0, len, reinterpret_cast<const jshort*>(src)); break;
+                        case 195: env->SetIntArrayRegion(reinterpret_cast<jintArray>(arr), 0, len, reinterpret_cast<const jint*>(src)); break;
+                        case 196: env->SetLongArrayRegion(reinterpret_cast<jlongArray>(arr), 0, len, reinterpret_cast<const jlong*>(src)); break;
+                        case 197: env->SetFloatArrayRegion(reinterpret_cast<jfloatArray>(arr), 0, len, reinterpret_cast<const jfloat*>(src)); break;
+                        case 198: env->SetDoubleArrayRegion(reinterpret_cast<jdoubleArray>(arr), 0, len, reinterpret_cast<const jdouble*>(src)); break;
+                    }
+                }
+            }
+            if (mode != JNI_COMMIT) guestFree(gPtr);
+            return ret1(0);
+        }
+        case 199: case 200: case 201: case 202: case 203: case 204: case 205: case 206: {
+            jarray arr = unwrapJniHandle<jarray>(a1);
+            jsize start = static_cast<jsize>(a2);
+            jsize len = static_cast<jsize>(a3);
+            void* dst = guestToHost(readGuestArg(4, a0, a1, a2, a3, guestSp));
+            if (arr && dst && len > 0) {
+                switch (slotIdx) {
+                    case 199: env->GetBooleanArrayRegion(reinterpret_cast<jbooleanArray>(arr), start, len, reinterpret_cast<jboolean*>(dst)); break;
+                    case 200: env->GetByteArrayRegion(reinterpret_cast<jbyteArray>(arr), start, len, reinterpret_cast<jbyte*>(dst)); break;
+                    case 201: env->GetCharArrayRegion(reinterpret_cast<jcharArray>(arr), start, len, reinterpret_cast<jchar*>(dst)); break;
+                    case 202: env->GetShortArrayRegion(reinterpret_cast<jshortArray>(arr), start, len, reinterpret_cast<jshort*>(dst)); break;
+                    case 203: env->GetIntArrayRegion(reinterpret_cast<jintArray>(arr), start, len, reinterpret_cast<jint*>(dst)); break;
+                    case 204: env->GetLongArrayRegion(reinterpret_cast<jlongArray>(arr), start, len, reinterpret_cast<jlong*>(dst)); break;
+                    case 205: env->GetFloatArrayRegion(reinterpret_cast<jfloatArray>(arr), start, len, reinterpret_cast<jfloat*>(dst)); break;
+                    case 206: env->GetDoubleArrayRegion(reinterpret_cast<jdoubleArray>(arr), start, len, reinterpret_cast<jdouble*>(dst)); break;
+                }
+            }
+            return ret1(0);
+        }
+        case 207: case 208: case 209: case 210: case 211: case 212: case 213: case 214: {
+            jarray arr = unwrapJniHandle<jarray>(a1);
+            jsize start = static_cast<jsize>(a2);
+            jsize len = static_cast<jsize>(a3);
+            const void* src = guestToHost(readGuestArg(4, a0, a1, a2, a3, guestSp));
+            if (arr && src && len > 0) {
+                switch (slotIdx) {
+                    case 207: env->SetBooleanArrayRegion(reinterpret_cast<jbooleanArray>(arr), start, len, reinterpret_cast<const jboolean*>(src)); break;
+                    case 208: env->SetByteArrayRegion(reinterpret_cast<jbyteArray>(arr), start, len, reinterpret_cast<const jbyte*>(src)); break;
+                    case 209: env->SetCharArrayRegion(reinterpret_cast<jcharArray>(arr), start, len, reinterpret_cast<const jchar*>(src)); break;
+                    case 210: env->SetShortArrayRegion(reinterpret_cast<jshortArray>(arr), start, len, reinterpret_cast<const jshort*>(src)); break;
+                    case 211: env->SetIntArrayRegion(reinterpret_cast<jintArray>(arr), start, len, reinterpret_cast<const jint*>(src)); break;
+                    case 212: env->SetLongArrayRegion(reinterpret_cast<jlongArray>(arr), start, len, reinterpret_cast<const jlong*>(src)); break;
+                    case 213: env->SetFloatArrayRegion(reinterpret_cast<jfloatArray>(arr), start, len, reinterpret_cast<const jfloat*>(src)); break;
+                    case 214: env->SetDoubleArrayRegion(reinterpret_cast<jdoubleArray>(arr), start, len, reinterpret_cast<const jdouble*>(src)); break;
+                }
+            }
+            return ret1(0);
         }
         case 215: { // RegisterNatives(env, clazz, methods32, nMethods)
             jclass clazz = unwrapJniHandle<jclass>(a1);
             const void* m32 = guestToHost(a2);
             jint n = static_cast<jint>(a3);
-            if (!clazz || !m32 || n <= 0) return static_cast<uint64_t>(JNI_ERR);
+            if (!clazz || !m32 || n <= 0) return ret1(static_cast<uint64_t>(JNI_ERR));
             const auto* arr = reinterpret_cast<const JniNativeMethod32*>(m32);
             std::vector<JNINativeMethod> m64;
             m64.reserve(static_cast<size_t>(n));
             for (jint i = 0; i < n; ++i) {
                 const char* nm = reinterpret_cast<const char*>(g_guestArenaBase + arr[i].namePtr32);
                 const char* sg = reinterpret_cast<const char*>(g_guestArenaBase + arr[i].sigPtr32);
-                void* fn64 = emux_shim_lookup_target(arr[i].fnPtr32);
-                if (fn64) m64.push_back(JNINativeMethod{nm, sg, fn64});
+                void* stubFn = createRegisteredNativeStub(arr[i].fnPtr32, sg);
+                if (stubFn) m64.push_back(JNINativeMethod{nm, sg, stubFn});
             }
-            if (m64.empty()) return static_cast<uint64_t>(JNI_ERR);
-            return static_cast<uint64_t>(env->RegisterNatives(clazz, m64.data(), static_cast<jint>(m64.size())));
+            {
+                std::lock_guard<std::mutex> lock(g_jniMutex);
+                sealCurrentNativeStubPageLocked();
+            }
+            if (m64.empty()) return ret1(static_cast<uint64_t>(JNI_ERR));
+            return ret1(static_cast<uint64_t>(env->RegisterNatives(clazz, m64.data(), static_cast<jint>(m64.size()))));
         }
+        case 216: return ret1(static_cast<uint64_t>(env->UnregisterNatives(unwrapJniHandle<jclass>(a1))));
+        case 217: return ret1(static_cast<uint64_t>(env->MonitorEnter(unwrapJniHandle<jobject>(a1))));
+        case 218: return ret1(static_cast<uint64_t>(env->MonitorExit(unwrapJniHandle<jobject>(a1))));
         case 219: { // GetJavaVM(env, JavaVM** p_vm32)
             JavaVM* vm = nullptr;
             jint r = env->GetJavaVM(&vm);
@@ -783,12 +1428,114 @@ uint64_t dispatchJniEnvCall(uint32_t slotIdx, uint64_t a0, uint64_t a1, uint64_t
                 uint32_t vm32 = wrapJavaVM(vm);
                 std::memcpy(guestToHost(a1), &vm32, 4);
             }
-            return static_cast<uint64_t>(r);
+            return ret1(static_cast<uint64_t>(r));
         }
-        case 228: return static_cast<uint64_t>(env->ExceptionCheck());
+        case 220: {
+            void* dst = guestToHost(readGuestArg(4, a0, a1, a2, a3, guestSp));
+            env->GetStringRegion(unwrapJniHandle<jstring>(a1), static_cast<jsize>(a2), static_cast<jsize>(a3), reinterpret_cast<jchar*>(dst));
+            return ret1(0);
+        }
+        case 221: {
+            void* dst = guestToHost(readGuestArg(4, a0, a1, a2, a3, guestSp));
+            env->GetStringUTFRegion(unwrapJniHandle<jstring>(a1), static_cast<jsize>(a2), static_cast<jsize>(a3), reinterpret_cast<char*>(dst));
+            return ret1(0);
+        }
+        case 222: { // GetPrimitiveArrayCritical
+            jarray arr = unwrapJniHandle<jarray>(a1);
+            if (!arr) return ret1(0);
+            jsize len = env->GetArrayLength(arr);
+            uint32_t elemSize = 1;
+            auto checkArrType = [&](const char* desc, uint32_t sz) {
+                jclass cls = env->FindClass(desc);
+                if (cls) {
+                    if (env->IsInstanceOf(arr, cls)) elemSize = sz;
+                    env->DeleteLocalRef(cls);
+                } else if (env->ExceptionCheck()) {
+                    env->ExceptionClear();
+                }
+            };
+            checkArrType("[D", 8);
+            if (elemSize == 1) checkArrType("[J", 8);
+            if (elemSize == 1) checkArrType("[F", 4);
+            if (elemSize == 1) checkArrType("[I", 4);
+            if (elemSize == 1) checkArrType("[S", 2);
+            if (elemSize == 1) checkArrType("[C", 2);
+            uint32_t totalBytes = static_cast<uint32_t>(len) * elemSize;
+            uint32_t gPtr = guestMalloc(std::max<uint32_t>(16u, totalBytes));
+            jboolean isCopy = JNI_FALSE;
+            void* crit = env->GetPrimitiveArrayCritical(arr, &isCopy);
+            if (crit && gPtr && g_guestArenaBase && totalBytes > 0) {
+                std::memcpy(g_guestArenaBase + gPtr, crit, totalBytes);
+            }
+            if (crit) env->ReleasePrimitiveArrayCritical(arr, crit, JNI_ABORT);
+            {
+                std::lock_guard<std::mutex> lock(g_jniMutex);
+                g_criticalArrayShadows[gPtr] = CriticalArrayShadow{arr, len, elemSize};
+            }
+            if (isGuestPtr(a2)) {
+                jboolean one = JNI_TRUE;
+                std::memcpy(guestToHost(a2), &one, 1);
+            }
+            return ret1(gPtr);
+        }
+        case 223: { // ReleasePrimitiveArrayCritical
+            uint32_t gPtr = static_cast<uint32_t>(a2 & 0xFFFFFFFFULL);
+            jint mode = static_cast<jint>(a3);
+            CriticalArrayShadow info{};
+            bool found = false;
+            {
+                std::lock_guard<std::mutex> lock(g_jniMutex);
+                auto it = g_criticalArrayShadows.find(gPtr);
+                if (it != g_criticalArrayShadows.end()) {
+                    info = it->second;
+                    found = true;
+                    if (mode != JNI_COMMIT) g_criticalArrayShadows.erase(it);
+                }
+            }
+            if (found && info.arr && isGuestPtr(gPtr) && g_guestArenaBase && mode != JNI_ABORT) {
+                jboolean isCopy = JNI_FALSE;
+                void* crit = env->GetPrimitiveArrayCritical(info.arr, &isCopy);
+                if (crit) {
+                    size_t totalBytes = static_cast<size_t>(info.len) * info.elemSize;
+                    if (totalBytes > 0) {
+                        std::memcpy(crit, g_guestArenaBase + gPtr, totalBytes);
+                    }
+                    env->ReleasePrimitiveArrayCritical(info.arr, crit, 0);
+                }
+            }
+            if (mode != JNI_COMMIT) guestFree(gPtr);
+            return ret1(0);
+        }
+        case 224: {
+            jstring s = unwrapJniHandle<jstring>(a1);
+            jsize len = env->GetStringLength(s);
+            uint32_t gPtr = guestMalloc(static_cast<uint32_t>(len + 1) * 2u);
+            if (gPtr && g_guestArenaBase && len > 0) {
+                env->GetStringRegion(s, 0, len, reinterpret_cast<jchar*>(g_guestArenaBase + gPtr));
+            }
+            if (isGuestPtr(a2)) {
+                jboolean one = JNI_TRUE;
+                std::memcpy(guestToHost(a2), &one, 1);
+            }
+            return ret1(gPtr);
+        }
+        case 225: guestFree(static_cast<uint32_t>(a2)); return ret1(0);
+        case 226: return ret1(wrapJniHandle(env->NewWeakGlobalRef(unwrapJniHandle<jobject>(a1))));
+        case 227: env->DeleteWeakGlobalRef(unwrapJniHandle<jobject>(a1)); return ret1(0);
+        case 228: return ret1(static_cast<uint64_t>(env->ExceptionCheck()));
+        case 229: return ret1(wrapJniHandle(env->NewDirectByteBuffer(guestToHost(a1), static_cast<jlong>(a2))));
+        case 230: {
+            void* p = env->GetDirectBufferAddress(unwrapJniHandle<jobject>(a1));
+            if (g_guestArenaBase && p >= g_guestArenaBase && p < g_guestArenaBase + kGuestArenaSize) {
+                return ret1(static_cast<uint64_t>(reinterpret_cast<uint8_t*>(p) - g_guestArenaBase));
+            }
+            return ret1(0);
+        }
+        case 231: return s64ToRet2(env->GetDirectBufferCapacity(unwrapJniHandle<jobject>(a1)));
+        case 232: return ret1(static_cast<uint64_t>(env->GetObjectRefType(unwrapJniHandle<jobject>(a1))));
         default:
             SHIM_LOGI("Unhandled JNIEnv32 slot #%u", slotIdx);
-            return 0;
+            return ret1(0);
     }
 }
 
@@ -799,6 +1546,345 @@ std::recursive_mutex* getOrCreateGuestMutex(uint32_t mutex32) {
     auto* m = new std::recursive_mutex();
     g_guestMutexes[mutex32] = m;
     return m;
+}
+
+uint32_t getGuestErrno32Ptr() {
+    if (tls_guestErrnoPtr == 0) {
+        tls_guestErrnoPtr = guestMalloc(16u);
+    }
+    if (tls_guestErrnoPtr != 0 && g_guestArenaBase) {
+        int32_t e = errno;
+        std::memcpy(g_guestArenaBase + tls_guestErrnoPtr, &e, 4);
+    }
+    return tls_guestErrnoPtr;
+}
+
+void syncGuestErrnoFromHost() {
+    if (tls_guestErrnoPtr != 0 && g_guestArenaBase) {
+        int32_t e = errno;
+        std::memcpy(g_guestArenaBase + tls_guestErrnoPtr, &e, 4);
+    }
+}
+
+void ensureBionicGlobalsAllocatedLocked(uint8_t* arena) {
+    if (!arena || g_bionicStackGuardAddr != 0) return;
+    auto allocBionic = [&](uint32_t sz) -> uint32_t {
+        uint32_t aligned = (sz + 15u) & ~15u;
+        uint32_t addr = g_nextJniStructOff;
+        g_nextJniStructOff += aligned;
+        std::memset(arena + addr, 0, aligned);
+        return addr;
+    };
+
+    g_bionicStackGuardAddr = allocBionic(16u);
+    uint32_t guardVal = 0xDEADBEEFu;
+    std::memcpy(arena + g_bionicStackGuardAddr, &guardVal, 4);
+
+    // 257-byte BSD/Bionic _ctype_ table: indices [0..256] correspond to c = -1..255
+    g_bionicCtypeAddr = allocBionic(272u);
+    uint8_t ctype[257] = {0};
+    constexpr uint8_t C_U = 0x01, C_L = 0x02, C_N = 0x04, C_S = 0x08;
+    constexpr uint8_t C_P = 0x10, C_C = 0x20, C_X = 0x40, C_B = 0x80;
+    for (int ch = 0; ch < 256; ++ch) {
+        uint8_t flags = 0;
+        if (ch < 0x20 || ch == 0x7F) flags |= C_C;
+        if (ch == ' ') flags |= C_B | C_S;
+        if (ch >= '\t' && ch <= '\r') flags |= C_S;
+        if (ch >= '0' && ch <= '9') flags |= C_N | C_X;
+        if (ch >= 'A' && ch <= 'Z') flags |= C_U | (ch <= 'F' ? C_X : 0);
+        if (ch >= 'a' && ch <= 'z') flags |= C_L | (ch <= 'f' ? C_X : 0);
+        if ((ch >= 0x21 && ch <= 0x2F) || (ch >= 0x3A && ch <= 0x40) ||
+            (ch >= 0x5B && ch <= 0x60) || (ch >= 0x7B && ch <= 0x7E)) {
+            flags |= C_P;
+        }
+        ctype[ch + 1] = flags;
+    }
+    std::memcpy(arena + g_bionicCtypeAddr, ctype, sizeof(ctype));
+
+    g_bionicTolowerAddr = allocBionic(272u);
+    g_bionicToupperAddr = allocBionic(272u);
+    uint16_t tol[257] = {0}, tou[257] = {0};
+    tol[0] = static_cast<uint16_t>(-1);
+    tou[0] = static_cast<uint16_t>(-1);
+    for (int ch = 0; ch < 256; ++ch) {
+        tol[ch + 1] = static_cast<uint16_t>((ch >= 'A' && ch <= 'Z') ? (ch + 32) : ch);
+        tou[ch + 1] = static_cast<uint16_t>((ch >= 'a' && ch <= 'z') ? (ch - 32) : ch);
+    }
+    std::memcpy(arena + g_bionicTolowerAddr, tol, sizeof(tol));
+    std::memcpy(arena + g_bionicToupperAddr, tou, sizeof(tou));
+
+    // Legacy Bionic __sF[3] (84 bytes * 3 = 252 bytes; alias 152*3 as well)
+    g_bionicSFileAddr = allocBionic(512u);
+
+    uint32_t sIn = wrapFilePtr(stdin);
+    uint32_t sOut = wrapFilePtr(stdout);
+    uint32_t sErr = wrapFilePtr(stderr);
+    g_bionicStdinPtrAddr = allocBionic(16u);
+    g_bionicStdoutPtrAddr = allocBionic(16u);
+    g_bionicStderrPtrAddr = allocBionic(16u);
+    std::memcpy(arena + g_bionicStdinPtrAddr, &sIn, 4);
+    std::memcpy(arena + g_bionicStdoutPtrAddr, &sOut, 4);
+    std::memcpy(arena + g_bionicStderrPtrAddr, &sErr, 4);
+
+    g_bionicPageSizeAddr = allocBionic(16u);
+    uint32_t pg = 4096u;
+    std::memcpy(arena + g_bionicPageSizeAddr, &pg, 4);
+}
+
+struct alignas(8) Arm32Stat64 {
+    uint64_t st_dev;
+    uint32_t __pad0;
+    uint32_t __st_ino;
+    uint32_t st_mode;
+    uint32_t st_nlink;
+    uint32_t st_uid;
+    uint32_t st_gid;
+    uint64_t st_rdev;
+    uint32_t __pad3;
+    int64_t  st_size;
+    uint32_t st_blksize;
+    uint64_t st_blocks;
+    int32_t  st_atime_sec;
+    int32_t  st_atime_nsec;
+    int32_t  st_mtime_sec;
+    int32_t  st_mtime_nsec;
+    int32_t  st_ctime_sec;
+    int32_t  st_ctime_nsec;
+    uint64_t st_ino;
+};
+static_assert(sizeof(Arm32Stat64) == 104, "ARM32 struct stat64 must be 104 bytes");
+static_assert(offsetof(Arm32Stat64, st_size) == 48, "ARM32 st_size must be at offset 48");
+static_assert(offsetof(Arm32Stat64, st_ino) == 96, "ARM32 st_ino must be at offset 96");
+
+void writeArm32Stat(uint32_t dstGuestAddr, const struct stat& st) {
+    if (!isGuestPtr(dstGuestAddr) || !g_guestArenaBase) return;
+    Arm32Stat64 s32{};
+    s32.st_dev = static_cast<uint64_t>(st.st_dev);
+    s32.__st_ino = static_cast<uint32_t>(st.st_ino);
+    s32.st_mode = static_cast<uint32_t>(st.st_mode);
+    s32.st_nlink = static_cast<uint32_t>(st.st_nlink);
+    s32.st_uid = static_cast<uint32_t>(st.st_uid);
+    s32.st_gid = static_cast<uint32_t>(st.st_gid);
+    s32.st_rdev = static_cast<uint64_t>(st.st_rdev);
+    s32.st_size = static_cast<int64_t>(st.st_size);
+    s32.st_blksize = static_cast<uint32_t>(st.st_blksize);
+    s32.st_blocks = static_cast<uint64_t>(st.st_blocks);
+    s32.st_atime_sec = static_cast<int32_t>(st.st_atim.tv_sec);
+    s32.st_atime_nsec = static_cast<int32_t>(st.st_atim.tv_nsec);
+    s32.st_mtime_sec = static_cast<int32_t>(st.st_mtim.tv_sec);
+    s32.st_mtime_nsec = static_cast<int32_t>(st.st_mtim.tv_nsec);
+    s32.st_ctime_sec = static_cast<int32_t>(st.st_ctim.tv_sec);
+    s32.st_ctime_nsec = static_cast<int32_t>(st.st_ctim.tv_nsec);
+    s32.st_ino = static_cast<uint64_t>(st.st_ino);
+    std::memcpy(g_guestArenaBase + dstGuestAddr, &s32, sizeof(s32));
+}
+
+struct Arm32SigInfo {
+    int32_t si_signo;
+    int32_t si_errno;
+    int32_t si_code;
+    uint32_t si_addr;
+    uint8_t pad[112];
+};
+static_assert(sizeof(Arm32SigInfo) == 128, "Arm32SigInfo must be 128 bytes");
+
+struct Arm32SigContext {
+    uint32_t trap_no;
+    uint32_t error_code;
+    uint32_t oldmask;
+    uint32_t arm_r0, arm_r1, arm_r2, arm_r3, arm_r4, arm_r5, arm_r6, arm_r7;
+    uint32_t arm_r8, arm_r9, arm_r10, arm_fp, arm_ip, arm_sp, arm_lr, arm_pc;
+    uint32_t arm_cpsr;
+    uint32_t fault_address;
+};
+
+struct Arm32UContext {
+    uint32_t uc_flags;
+    uint32_t uc_link;
+    uint32_t ss_sp;
+    uint32_t ss_flags;
+    uint32_t ss_size;
+    Arm32SigContext uc_mcontext;
+    uint32_t uc_sigmask[2];
+};
+
+void hostSignalTrampoline(int sig, siginfo_t* info, void* uctxVoid) {
+    GuestSigActionState state{};
+    struct sigaction prevAct{};
+    {
+        std::lock_guard<std::mutex> lock(g_signalMutex);
+        if (sig >= 0 && sig < 64) {
+            state = g_guestSigHandlers[sig];
+            prevAct = g_prevHostSigActions[sig];
+        }
+    }
+
+    uintptr_t faultAddr = info ? reinterpret_cast<uintptr_t>(info->si_addr) : 0;
+    bool faultInArena = g_guestArenaBase &&
+                        faultAddr >= reinterpret_cast<uintptr_t>(g_guestArenaBase) &&
+                        faultAddr < reinterpret_cast<uintptr_t>(g_guestArenaBase + kGuestArenaSize);
+    bool haveGuestHandler = (state.handler32 > 1u);
+
+    auto invokePrevHost = [&]() {
+        if ((prevAct.sa_flags & SA_SIGINFO) && prevAct.sa_sigaction) {
+            prevAct.sa_sigaction(sig, info, uctxVoid);
+            return;
+        }
+        if (prevAct.sa_handler && prevAct.sa_handler != SIG_IGN && prevAct.sa_handler != SIG_DFL) {
+            prevAct.sa_handler(sig);
+            return;
+        }
+        if (sig == SIGSEGV || sig == SIGILL || sig == SIGFPE || sig == SIGBUS) {
+            struct sigaction dfl{};
+            dfl.sa_handler = SIG_DFL;
+            sigaction(sig, &dfl, nullptr);
+            raise(sig);
+        }
+    };
+
+    // Preserve host ART/JVM NPE & GC barriers when fault did not hit guest arena and signal is SIGSEGV
+    if (!haveGuestHandler || (sig == SIGSEGV && !faultInArena && state.handler32 == 0)) {
+        invokePrevHost();
+        return;
+    }
+
+    void* guestFn = emux_shim_lookup_target(state.handler32);
+    if (!guestFn) {
+        if (sig == SIGSEGV && !faultInArena) invokePrevHost();
+        return;
+    }
+
+    uint32_t sp = emux_shim_get_thread_sp();
+#ifdef __aarch64__
+    auto* uc64 = reinterpret_cast<ucontext_t*>(uctxVoid);
+    if (uc64) {
+        uint64_t gsp64 = uc64->uc_mcontext.regs[19];
+        if (gsp64 >= kGuestHeapEnd && gsp64 < kGuestStackTopBase) {
+            sp = static_cast<uint32_t>(gsp64);
+        }
+    }
+#endif
+    sp = (sp - 128u) & ~15u;
+    uint32_t siGuest = sp - sizeof(Arm32SigInfo);
+    uint32_t ucGuest = (siGuest - sizeof(Arm32UContext)) & ~15u;
+    uint32_t handlerSp = (ucGuest - 32u) & ~15u;
+
+    Arm32SigInfo si32{};
+    si32.si_signo = sig;
+    si32.si_errno = info ? info->si_errno : 0;
+    si32.si_code = info ? info->si_code : 0;
+    si32.si_addr = faultInArena
+        ? static_cast<uint32_t>(faultAddr - reinterpret_cast<uintptr_t>(g_guestArenaBase))
+        : 0u;
+
+    Arm32UContext uc32{};
+    uc32.uc_mcontext.fault_address = si32.si_addr;
+#ifdef __aarch64__
+    if (uc64) {
+        uc32.uc_mcontext.arm_r0 = static_cast<uint32_t>(uc64->uc_mcontext.regs[0]);
+        uc32.uc_mcontext.arm_r1 = static_cast<uint32_t>(uc64->uc_mcontext.regs[1]);
+        uc32.uc_mcontext.arm_r2 = static_cast<uint32_t>(uc64->uc_mcontext.regs[2]);
+        uc32.uc_mcontext.arm_r3 = static_cast<uint32_t>(uc64->uc_mcontext.regs[3]);
+        uc32.uc_mcontext.arm_r4 = static_cast<uint32_t>(uc64->uc_mcontext.regs[4]);
+        uc32.uc_mcontext.arm_r5 = static_cast<uint32_t>(uc64->uc_mcontext.regs[5]);
+        uc32.uc_mcontext.arm_r6 = static_cast<uint32_t>(uc64->uc_mcontext.regs[6]);
+        uc32.uc_mcontext.arm_r7 = static_cast<uint32_t>(uc64->uc_mcontext.regs[7]);
+        uc32.uc_mcontext.arm_r8 = static_cast<uint32_t>(uc64->uc_mcontext.regs[8]);
+        uc32.uc_mcontext.arm_r9 = static_cast<uint32_t>(uc64->uc_mcontext.regs[9]);
+        uc32.uc_mcontext.arm_r10 = static_cast<uint32_t>(uc64->uc_mcontext.regs[10]);
+        uc32.uc_mcontext.arm_fp = static_cast<uint32_t>(uc64->uc_mcontext.regs[11]);
+        uc32.uc_mcontext.arm_ip = static_cast<uint32_t>(uc64->uc_mcontext.regs[12]);
+        uc32.uc_mcontext.arm_sp = static_cast<uint32_t>(uc64->uc_mcontext.regs[19]);
+        uc32.uc_mcontext.arm_lr = static_cast<uint32_t>(uc64->uc_mcontext.regs[14]);
+        uc32.uc_mcontext.arm_cpsr = static_cast<uint32_t>(uc64->uc_mcontext.pstate);
+    }
+#endif
+    uint32_t origPc = uc32.uc_mcontext.arm_pc;
+    if (g_guestArenaBase) {
+        std::memcpy(g_guestArenaBase + siGuest, &si32, sizeof(si32));
+        std::memcpy(g_guestArenaBase + ucGuest, &uc32, sizeof(uc32));
+    }
+
+    invokeGuestWithState(guestFn, static_cast<uint64_t>(sig), siGuest, ucGuest, 0, handlerSp);
+
+#ifdef __aarch64__
+    if (uc64 && g_guestArenaBase) {
+        std::memcpy(&uc32, g_guestArenaBase + ucGuest, sizeof(uc32));
+        if (uc32.uc_mcontext.arm_pc != origPc && uc32.uc_mcontext.arm_pc != 0) {
+            void* redirect = emux_shim_lookup_target(uc32.uc_mcontext.arm_pc);
+            if (redirect) {
+                uc64->uc_mcontext.regs[0] = uc32.uc_mcontext.arm_r0;
+                uc64->uc_mcontext.regs[1] = uc32.uc_mcontext.arm_r1;
+                uc64->uc_mcontext.regs[2] = uc32.uc_mcontext.arm_r2;
+                uc64->uc_mcontext.regs[3] = uc32.uc_mcontext.arm_r3;
+                uc64->uc_mcontext.regs[4] = uc32.uc_mcontext.arm_r4;
+                uc64->uc_mcontext.regs[5] = uc32.uc_mcontext.arm_r5;
+                uc64->uc_mcontext.regs[6] = uc32.uc_mcontext.arm_r6;
+                uc64->uc_mcontext.regs[7] = uc32.uc_mcontext.arm_r7;
+                uc64->uc_mcontext.regs[8] = uc32.uc_mcontext.arm_r8;
+                uc64->uc_mcontext.regs[9] = uc32.uc_mcontext.arm_r9;
+                uc64->uc_mcontext.regs[10] = uc32.uc_mcontext.arm_r10;
+                uc64->uc_mcontext.regs[11] = uc32.uc_mcontext.arm_fp;
+                uc64->uc_mcontext.regs[12] = uc32.uc_mcontext.arm_ip;
+                uc64->uc_mcontext.regs[19] = uc32.uc_mcontext.arm_sp;
+                uc64->uc_mcontext.regs[14] = uc32.uc_mcontext.arm_lr;
+                uc64->uc_mcontext.pc = reinterpret_cast<uint64_t>(redirect);
+            }
+        }
+    }
+#endif
+}
+
+int installGuestSigAction(int sig, uint32_t actGuestPtr, uint32_t oldActGuestPtr) {
+    if (sig <= 0 || sig >= 64) {
+        errno = EINVAL;
+        return -1;
+    }
+    GuestSigActionState prevState{};
+    {
+        std::lock_guard<std::mutex> lock(g_signalMutex);
+        prevState = g_guestSigHandlers[sig];
+        if (isGuestPtr(oldActGuestPtr) && g_guestArenaBase) {
+            uint32_t oldWords[4] = {prevState.handler32, 0, prevState.flags, 0};
+            std::memcpy(g_guestArenaBase + oldActGuestPtr, oldWords, sizeof(oldWords));
+        }
+        if (isGuestPtr(actGuestPtr) && g_guestArenaBase) {
+            uint32_t words[4] = {0};
+            std::memcpy(words, g_guestArenaBase + actGuestPtr, sizeof(words));
+            uint32_t w0 = words[0];
+            uint32_t w1 = words[1];
+            uint32_t handler = 0;
+            uint32_t flags = 0;
+            // Distinguish legacy ARM32 uapi sigaction {handler, mask, flags} vs unified Bionic {flags, handler, mask}
+            if ((w0 <= 1u) || (isGuestPtr(w0 & ~1u) && w0 < kGuestHeapStart)) {
+                handler = w0;
+                flags = words[2];
+            } else {
+                flags = w0;
+                handler = w1;
+            }
+            g_guestSigHandlers[sig] = GuestSigActionState{handler, flags};
+
+            struct sigaction sa{};
+            if (handler == 1u) {
+                sa.sa_handler = SIG_IGN;
+            } else if (handler == 0u) {
+                sa.sa_handler = SIG_DFL;
+            } else {
+                sa.sa_sigaction = hostSignalTrampoline;
+                sa.sa_flags = SA_SIGINFO | SA_RESTART;
+                if (flags & SA_ONSTACK) sa.sa_flags |= SA_ONSTACK;
+            }
+            sigemptyset(&sa.sa_mask);
+            struct sigaction oldHost{};
+            if (sigaction(sig, &sa, &oldHost) == 0) {
+                if (oldHost.sa_sigaction != hostSignalTrampoline) {
+                    g_prevHostSigActions[sig] = oldHost;
+                }
+            }
+        }
+    }
+    return 0;
 }
 
 } // namespace
@@ -836,6 +1922,9 @@ uint32_t emux_shim_get_thread_sp() {
             top = kGuestStackTopBase - 0x10000u;
         }
         tls_guestStackTop = top;
+    }
+    if (tls_guestSpCursor >= kGuestHeapEnd && tls_guestSpCursor < kGuestStackTopBase) {
+        return (tls_guestSpCursor - 64u) & ~15u;
     }
     return tls_guestStackTop;
 }
@@ -900,6 +1989,11 @@ void emux_shim_init_module(const emux::EmuxModuleDesc* desc) {
     }
 
     {
+        std::lock_guard<std::mutex> jniLock(g_jniMutex);
+        ensureBionicGlobalsAllocatedLocked(arena);
+    }
+
+    {
         std::lock_guard<std::mutex> lock(g_moduleMutex);
         g_modules.push_back(RegisteredModule{
             reinterpret_cast<const emux::EmuxGuestToA64*>(desc->lookupTable),
@@ -922,9 +2016,20 @@ void emux_shim_init_module(const emux::EmuxModuleDesc* desc) {
         if (slots && dynstr) {
             for (uint64_t i = 0; i < desc->importSlotCount; ++i) {
                 std::string symName(dynstr + slots[i].dynstrNameOffset);
-                uint32_t token = internImportTokenLocked(symName);
+                uint32_t val = 0;
+                if (symName == "__stack_chk_guard") val = g_bionicStackGuardAddr;
+                else if (symName == "_ctype_") val = g_bionicCtypeAddr;
+                else if (symName == "_tolower_tab_") val = g_bionicTolowerAddr;
+                else if (symName == "_toupper_tab_") val = g_bionicToupperAddr;
+                else if (symName == "__sF") val = g_bionicSFileAddr;
+                else if (symName == "stdin") val = g_bionicStdinPtrAddr;
+                else if (symName == "stdout") val = g_bionicStdoutPtrAddr;
+                else if (symName == "stderr") val = g_bionicStderrPtrAddr;
+                else if (symName == "__page_size") val = g_bionicPageSizeAddr;
+                else val = internImportTokenLocked(symName);
+
                 if (slots[i].guestSlotVaddr + 4 <= kGuestHeapStart) {
-                    std::memcpy(arena + slots[i].guestSlotVaddr, &token, 4);
+                    std::memcpy(arena + slots[i].guestSlotVaddr, &val, 4);
                 }
             }
         }
@@ -950,7 +2055,7 @@ void emux_shim_init_module(const emux::EmuxModuleDesc* desc) {
 }
 
 __attribute__((visibility("default")))
-uint64_t emux_shim_call_import(
+EmuxRet2 emux_shim_call_import(
     const char* symName,
     uint64_t a0,
     uint64_t a1,
@@ -958,7 +2063,8 @@ uint64_t emux_shim_call_import(
     uint64_t a3,
     uint32_t guestSp
 ) {
-    if (!symName) return 0;
+    if (!symName) return ret1(0);
+    GuestSpScope spScope(guestSp);
 
     // 1. Cross-module call to another recompiled 32-bit .so
     uint32_t crossGuestVaddr = 0;
@@ -976,33 +2082,166 @@ uint64_t emux_shim_call_import(
 
     // 2. 32-bit guest heap & memory primitives
     if (std::strcmp(symName, "malloc") == 0 || std::strcmp(symName, "_Znwj") == 0 || std::strcmp(symName, "_Znaj") == 0) {
-        return guestMalloc(static_cast<uint32_t>(a0));
+        return ret1(guestMalloc(static_cast<uint32_t>(a0)));
     }
     if (std::strcmp(symName, "calloc") == 0) {
-        return guestCalloc(static_cast<uint32_t>(a0), static_cast<uint32_t>(a1));
+        return ret1(guestCalloc(static_cast<uint32_t>(a0), static_cast<uint32_t>(a1)));
     }
     if (std::strcmp(symName, "realloc") == 0) {
-        return guestRealloc(static_cast<uint32_t>(a0), static_cast<uint32_t>(a1));
+        return ret1(guestRealloc(static_cast<uint32_t>(a0), static_cast<uint32_t>(a1)));
     }
     if (std::strcmp(symName, "free") == 0 || std::strcmp(symName, "_ZdlPv") == 0 || std::strcmp(symName, "_ZdaPv") == 0) {
-        return 0;
+        guestFree(static_cast<uint32_t>(a0));
+        return ret1(0);
     }
     if (std::strcmp(symName, "memcpy") == 0 || std::strncmp(symName, "__aeabi_memcpy", 14) == 0) {
         void* dst = guestToHost(a0);
         const void* src = guestToHost(a1);
         if (dst && src) std::memcpy(dst, src, static_cast<size_t>(a2));
-        return a0;
+        return ret1(a0);
     }
     if (std::strcmp(symName, "memmove") == 0 || std::strncmp(symName, "__aeabi_memmove", 15) == 0) {
         void* dst = guestToHost(a0);
         const void* src = guestToHost(a1);
         if (dst && src) std::memmove(dst, src, static_cast<size_t>(a2));
-        return a0;
+        return ret1(a0);
     }
     if (std::strcmp(symName, "memset") == 0 || std::strncmp(symName, "__aeabi_memset", 14) == 0) {
         void* dst = guestToHost(a0);
         if (dst) std::memset(dst, static_cast<int>(a1), static_cast<size_t>(a2));
-        return a0;
+        return ret1(a0);
+    }
+    if (std::strncmp(symName, "__aeabi_memclr", 14) == 0) {
+        void* dst = guestToHost(a0);
+        if (dst) std::memset(dst, 0, static_cast<size_t>(a1));
+        return ret1(a0);
+    }
+
+    // 2b. ARM32 EABI math/64-bit/division helpers & C++ static guard / atexit
+    if (std::strcmp(symName, "__aeabi_idiv") == 0) {
+        int32_t n = static_cast<int32_t>(a0), d = static_cast<int32_t>(a1);
+        return ret1(d != 0 ? static_cast<uint32_t>(n / d) : 0u);
+    }
+    if (std::strcmp(symName, "__aeabi_uidiv") == 0) {
+        uint32_t n = static_cast<uint32_t>(a0), d = static_cast<uint32_t>(a1);
+        return ret1(d != 0 ? (n / d) : 0u);
+    }
+    if (std::strcmp(symName, "__aeabi_idivmod") == 0) {
+        int32_t n = static_cast<int32_t>(a0), d = static_cast<int32_t>(a1);
+        if (d == 0) return ret2(0, 0);
+        return ret2(static_cast<uint32_t>(n / d), static_cast<uint32_t>(n % d));
+    }
+    if (std::strcmp(symName, "__aeabi_uidivmod") == 0) {
+        uint32_t n = static_cast<uint32_t>(a0), d = static_cast<uint32_t>(a1);
+        if (d == 0) return ret2(0, 0);
+        return ret2(n / d, n % d);
+    }
+    if (std::strcmp(symName, "__aeabi_ldivmod") == 0) {
+        int64_t n = static_cast<int64_t>(u32PairToU64(a0, a1));
+        int64_t d = static_cast<int64_t>(u32PairToU64(a2, a3));
+        return s64ToRet2(d != 0 ? (n / d) : 0LL);
+    }
+    if (std::strcmp(symName, "__aeabi_uldivmod") == 0) {
+        uint64_t n = u32PairToU64(a0, a1);
+        uint64_t d = u32PairToU64(a2, a3);
+        return u64ToRet2(d != 0 ? (n / d) : 0ULL);
+    }
+    if (std::strcmp(symName, "__aeabi_lmul") == 0) {
+        return u64ToRet2(u32PairToU64(a0, a1) * u32PairToU64(a2, a3));
+    }
+    if (std::strcmp(symName, "__aeabi_llsl") == 0) {
+        return u64ToRet2(u32PairToU64(a0, a1) << (a2 & 63u));
+    }
+    if (std::strcmp(symName, "__aeabi_llsr") == 0) {
+        return u64ToRet2(u32PairToU64(a0, a1) >> (a2 & 63u));
+    }
+    if (std::strcmp(symName, "__aeabi_lasr") == 0) {
+        return s64ToRet2(static_cast<int64_t>(u32PairToU64(a0, a1)) >> (a2 & 63u));
+    }
+    if (std::strcmp(symName, "__aeabi_lcmp") == 0) {
+        int64_t x = static_cast<int64_t>(u32PairToU64(a0, a1));
+        int64_t y = static_cast<int64_t>(u32PairToU64(a2, a3));
+        return ret1(x < y ? static_cast<uint64_t>(-1) : (x > y ? 1ULL : 0ULL));
+    }
+    if (std::strcmp(symName, "__aeabi_ulcmp") == 0) {
+        uint64_t x = u32PairToU64(a0, a1), y = u32PairToU64(a2, a3);
+        return ret1(x < y ? static_cast<uint64_t>(-1) : (x > y ? 1ULL : 0ULL));
+    }
+    // __aeabi_* float/double helpers
+    if (std::strcmp(symName, "__aeabi_i2f") == 0)   return ret1(f32ToU64(static_cast<float>(static_cast<int32_t>(a0))));
+    if (std::strcmp(symName, "__aeabi_ui2f") == 0)  return ret1(f32ToU64(static_cast<float>(static_cast<uint32_t>(a0))));
+    if (std::strcmp(symName, "__aeabi_l2f") == 0)   return ret1(f32ToU64(static_cast<float>(static_cast<int64_t>(u32PairToU64(a0, a1)))));
+    if (std::strcmp(symName, "__aeabi_ul2f") == 0)  return ret1(f32ToU64(static_cast<float>(u32PairToU64(a0, a1))));
+    if (std::strcmp(symName, "__aeabi_f2iz") == 0)  return ret1(static_cast<uint32_t>(static_cast<int32_t>(u32ToF32(a0))));
+    if (std::strcmp(symName, "__aeabi_f2uiz") == 0) return ret1(static_cast<uint32_t>(u32ToF32(a0)));
+    if (std::strcmp(symName, "__aeabi_f2lz") == 0)  return s64ToRet2(static_cast<int64_t>(u32ToF32(a0)));
+    if (std::strcmp(symName, "__aeabi_f2ulz") == 0) return u64ToRet2(static_cast<uint64_t>(u32ToF32(a0)));
+    if (std::strcmp(symName, "__aeabi_f2d") == 0)   return f64ToRet2(static_cast<double>(u32ToF32(a0)));
+    if (std::strcmp(symName, "__aeabi_d2f") == 0)   return ret1(f32ToU64(static_cast<float>(u64PairToF64(a0, a1))));
+    if (std::strcmp(symName, "__aeabi_i2d") == 0)   return f64ToRet2(static_cast<double>(static_cast<int32_t>(a0)));
+    if (std::strcmp(symName, "__aeabi_ui2d") == 0)  return f64ToRet2(static_cast<double>(static_cast<uint32_t>(a0)));
+    if (std::strcmp(symName, "__aeabi_l2d") == 0)   return f64ToRet2(static_cast<double>(static_cast<int64_t>(u32PairToU64(a0, a1))));
+    if (std::strcmp(symName, "__aeabi_ul2d") == 0)  return f64ToRet2(static_cast<double>(u32PairToU64(a0, a1)));
+    if (std::strcmp(symName, "__aeabi_d2iz") == 0)  return ret1(static_cast<uint32_t>(static_cast<int32_t>(u64PairToF64(a0, a1))));
+    if (std::strcmp(symName, "__aeabi_d2uiz") == 0) return ret1(static_cast<uint32_t>(u64PairToF64(a0, a1)));
+    if (std::strcmp(symName, "__aeabi_d2lz") == 0)  return s64ToRet2(static_cast<int64_t>(u64PairToF64(a0, a1)));
+    if (std::strcmp(symName, "__aeabi_d2ulz") == 0) return u64ToRet2(static_cast<uint64_t>(u64PairToF64(a0, a1)));
+    if (std::strcmp(symName, "__aeabi_fadd") == 0)  return ret1(f32ToU64(u32ToF32(a0) + u32ToF32(a1)));
+    if (std::strcmp(symName, "__aeabi_fsub") == 0)  return ret1(f32ToU64(u32ToF32(a0) - u32ToF32(a1)));
+    if (std::strcmp(symName, "__aeabi_fmul") == 0)  return ret1(f32ToU64(u32ToF32(a0) * u32ToF32(a1)));
+    if (std::strcmp(symName, "__aeabi_fdiv") == 0)  return ret1(f32ToU64(u32ToF32(a0) / u32ToF32(a1)));
+    if (std::strcmp(symName, "__aeabi_fcmpeq") == 0) return ret1(u32ToF32(a0) == u32ToF32(a1) ? 1u : 0u);
+    if (std::strcmp(symName, "__aeabi_fcmplt") == 0) return ret1(u32ToF32(a0) <  u32ToF32(a1) ? 1u : 0u);
+    if (std::strcmp(symName, "__aeabi_fcmple") == 0) return ret1(u32ToF32(a0) <= u32ToF32(a1) ? 1u : 0u);
+    if (std::strcmp(symName, "__aeabi_fcmpgt") == 0) return ret1(u32ToF32(a0) >  u32ToF32(a1) ? 1u : 0u);
+    if (std::strcmp(symName, "__aeabi_fcmpge") == 0) return ret1(u32ToF32(a0) >= u32ToF32(a1) ? 1u : 0u);
+    if (std::strcmp(symName, "__aeabi_fcmpun") == 0) return ret1((std::isnan(u32ToF32(a0)) || std::isnan(u32ToF32(a1))) ? 1u : 0u);
+    if (std::strcmp(symName, "__aeabi_dadd") == 0)  return f64ToRet2(u64PairToF64(a0, a1) + u64PairToF64(a2, a3));
+    if (std::strcmp(symName, "__aeabi_dsub") == 0)  return f64ToRet2(u64PairToF64(a0, a1) - u64PairToF64(a2, a3));
+    if (std::strcmp(symName, "__aeabi_dmul") == 0)  return f64ToRet2(u64PairToF64(a0, a1) * u64PairToF64(a2, a3));
+    if (std::strcmp(symName, "__aeabi_ddiv") == 0)  return f64ToRet2(u64PairToF64(a0, a1) / u64PairToF64(a2, a3));
+    if (std::strcmp(symName, "__aeabi_dcmpeq") == 0) return ret1(u64PairToF64(a0, a1) == u64PairToF64(a2, a3) ? 1u : 0u);
+    if (std::strcmp(symName, "__aeabi_dcmplt") == 0) return ret1(u64PairToF64(a0, a1) <  u64PairToF64(a2, a3) ? 1u : 0u);
+    if (std::strcmp(symName, "__aeabi_dcmple") == 0) return ret1(u64PairToF64(a0, a1) <= u64PairToF64(a2, a3) ? 1u : 0u);
+    if (std::strcmp(symName, "__aeabi_dcmpgt") == 0) return ret1(u64PairToF64(a0, a1) >  u64PairToF64(a2, a3) ? 1u : 0u);
+    if (std::strcmp(symName, "__aeabi_dcmpge") == 0) return ret1(u64PairToF64(a0, a1) >= u64PairToF64(a2, a3) ? 1u : 0u);
+    if (std::strcmp(symName, "__aeabi_dcmpun") == 0) return ret1((std::isnan(u64PairToF64(a0, a1)) || std::isnan(u64PairToF64(a2, a3))) ? 1u : 0u);
+    if (std::strcmp(symName, "__aeabi_atexit") == 0 || std::strcmp(symName, "__cxa_atexit") == 0 || std::strcmp(symName, "__cxa_finalize") == 0) {
+        return ret1(0);
+    }
+    if (std::strcmp(symName, "__cxa_guard_acquire") == 0) {
+        uint32_t gAddr = static_cast<uint32_t>(a0);
+        if (!isGuestPtr(gAddr) || !g_guestArenaBase) return ret1(0);
+        std::unique_lock<std::mutex> lk(g_cxaGuardMutex);
+        for (;;) {
+            uint8_t b0 = g_guestArenaBase[gAddr];
+            uint8_t b1 = g_guestArenaBase[gAddr + 1];
+            if (b0 & 1u) return ret1(0); // already initialized
+            if (b1 == 0u) {
+                g_guestArenaBase[gAddr + 1] = 1u;
+                return ret1(1);
+            }
+            g_cxaGuardCv.wait(lk);
+        }
+    }
+    if (std::strcmp(symName, "__cxa_guard_release") == 0) {
+        uint32_t gAddr = static_cast<uint32_t>(a0);
+        if (isGuestPtr(gAddr) && g_guestArenaBase) {
+            std::lock_guard<std::mutex> lk(g_cxaGuardMutex);
+            g_guestArenaBase[gAddr] = 1u;
+            g_guestArenaBase[gAddr + 1] = 0u;
+        }
+        g_cxaGuardCv.notify_all();
+        return ret1(0);
+    }
+    if (std::strcmp(symName, "__cxa_guard_abort") == 0) {
+        uint32_t gAddr = static_cast<uint32_t>(a0);
+        if (isGuestPtr(gAddr) && g_guestArenaBase) {
+            std::lock_guard<std::mutex> lk(g_cxaGuardMutex);
+            g_guestArenaBase[gAddr + 1] = 0u;
+        }
+        g_cxaGuardCv.notify_all();
+        return ret1(0);
     }
 
     // 3. Variadic string formatting & Android logging
@@ -1011,7 +2250,7 @@ uint64_t emux_shim_call_import(
         const char* fmt = reinterpret_cast<const char*>(guestToHost(a1));
         std::string s = formatGuestPrintf(fmt, 2, a0, a1, a2, a3, guestSp);
         if (dst) std::memcpy(dst, s.c_str(), s.size() + 1);
-        return s.size();
+        return ret1(s.size());
     }
     if (std::strcmp(symName, "snprintf") == 0) {
         char* dst = reinterpret_cast<char*>(guestToHost(a0));
@@ -1023,18 +2262,18 @@ uint64_t emux_shim_call_import(
             std::memcpy(dst, s.c_str(), copyLen);
             dst[copyLen] = '\0';
         }
-        return s.size();
+        return ret1(s.size());
     }
     if (std::strcmp(symName, "__android_log_print") == 0) {
         const char* tag = reinterpret_cast<const char*>(guestToHost(a1));
         const char* fmt = reinterpret_cast<const char*>(guestToHost(a2));
         std::string msg = formatGuestPrintf(fmt, 3, a0, a1, a2, a3, guestSp);
-        return __android_log_write(static_cast<int>(a0), tag ? tag : "Guest32", msg.c_str());
+        return ret1(static_cast<uint64_t>(__android_log_write(static_cast<int>(a0), tag ? tag : "Guest32", msg.c_str())));
     }
     if (std::strcmp(symName, "__android_log_write") == 0) {
         const char* tag = reinterpret_cast<const char*>(guestToHost(a1));
         const char* msg = reinterpret_cast<const char*>(guestToHost(a2));
-        return __android_log_write(static_cast<int>(a0), tag ? tag : "Guest32", msg ? msg : "");
+        return ret1(static_cast<uint64_t>(__android_log_write(static_cast<int>(a0), tag ? tag : "Guest32", msg ? msg : "")));
     }
 
     // 4. Guest pthread_create / mutex / cond / tls (4-byte ARM32 struct safe!)
@@ -1045,7 +2284,7 @@ uint64_t emux_shim_call_import(
         void* target = emux_shim_lookup_target(startFn32);
         if (!target) {
             SHIM_LOGE("pthread_create: unresolved start_routine 0x%x", startFn32);
-            return 1;
+            return ret1(1);
         }
         std::lock_guard<std::mutex> lock(g_pthreadMutex);
         uint32_t tidToken = g_nextPthreadId++;
@@ -1058,7 +2297,7 @@ uint64_t emux_shim_call_import(
         if (isGuestPtr(tidOut32)) {
             std::memcpy(g_guestArenaBase + tidOut32, &tidToken, 4);
         }
-        return 0;
+        return ret1(0);
     }
     if (std::strcmp(symName, "pthread_join") == 0) {
         std::thread* t = nullptr;
@@ -1072,7 +2311,7 @@ uint64_t emux_shim_call_import(
         }
         if (t && t->joinable()) t->join();
         delete t;
-        return 0;
+        return ret1(0);
     }
     if (std::strcmp(symName, "pthread_detach") == 0) {
         std::lock_guard<std::mutex> lock(g_pthreadMutex);
@@ -1080,46 +2319,46 @@ uint64_t emux_shim_call_import(
         if (it != g_guestThreads.end() && it->second.thr && it->second.thr->joinable()) {
             it->second.thr->detach();
         }
-        return 0;
+        return ret1(0);
     }
     if (std::strcmp(symName, "pthread_mutex_init") == 0) {
         getOrCreateGuestMutex(static_cast<uint32_t>(a0));
-        return 0;
+        return ret1(0);
     }
     if (std::strcmp(symName, "pthread_mutex_lock") == 0) {
         getOrCreateGuestMutex(static_cast<uint32_t>(a0))->lock();
-        return 0;
+        return ret1(0);
     }
     if (std::strcmp(symName, "pthread_mutex_trylock") == 0) {
-        return getOrCreateGuestMutex(static_cast<uint32_t>(a0))->try_lock() ? 0 : 16;
+        return ret1(getOrCreateGuestMutex(static_cast<uint32_t>(a0))->try_lock() ? 0 : 16);
     }
     if (std::strcmp(symName, "pthread_mutex_unlock") == 0) {
         getOrCreateGuestMutex(static_cast<uint32_t>(a0))->unlock();
-        return 0;
+        return ret1(0);
     }
     if (std::strcmp(symName, "pthread_mutex_destroy") == 0) {
-        return 0;
+        return ret1(0);
     }
     if (std::strcmp(symName, "pthread_cond_init") == 0) {
         getOrCreateGuestCond(static_cast<uint32_t>(a0));
-        return 0;
+        return ret1(0);
     }
     if (std::strcmp(symName, "pthread_cond_destroy") == 0) {
-        return 0;
+        return ret1(0);
     }
     if (std::strcmp(symName, "pthread_cond_signal") == 0) {
         getOrCreateGuestCond(static_cast<uint32_t>(a0))->notify_one();
-        return 0;
+        return ret1(0);
     }
     if (std::strcmp(symName, "pthread_cond_broadcast") == 0) {
         getOrCreateGuestCond(static_cast<uint32_t>(a0))->notify_all();
-        return 0;
+        return ret1(0);
     }
     if (std::strcmp(symName, "pthread_cond_wait") == 0) {
         auto* c = getOrCreateGuestCond(static_cast<uint32_t>(a0));
         auto* m = getOrCreateGuestMutex(static_cast<uint32_t>(a1));
         c->wait(*m);
-        return 0;
+        return ret1(0);
     }
     if (std::strcmp(symName, "pthread_cond_timedwait") == 0) {
         auto* c = getOrCreateGuestCond(static_cast<uint32_t>(a0));
@@ -1131,18 +2370,18 @@ uint64_t emux_shim_call_import(
             struct timespec now{};
             clock_gettime(CLOCK_REALTIME, &now);
             int64_t diffNs = (static_cast<int64_t>(ts32.tv_sec) - now.tv_sec) * 1000000000LL + (ts32.tv_nsec - now.tv_nsec);
-            if (diffNs <= 0) return ETIMEDOUT;
+            if (diffNs <= 0) return ret1(ETIMEDOUT);
             auto status = c->wait_for(*m, std::chrono::nanoseconds(diffNs));
-            return (status == std::cv_status::timeout) ? ETIMEDOUT : 0;
+            return ret1((status == std::cv_status::timeout) ? ETIMEDOUT : 0);
         }
         c->wait(*m);
-        return 0;
+        return ret1(0);
     }
     if (std::strcmp(symName, "pthread_self") == 0) {
-        return tls_guestTid;
+        return ret1(tls_guestTid);
     }
     if (std::strcmp(symName, "pthread_equal") == 0) {
-        return (static_cast<uint32_t>(a0) == static_cast<uint32_t>(a1)) ? 1u : 0u;
+        return ret1((static_cast<uint32_t>(a0) == static_cast<uint32_t>(a1)) ? 1u : 0u);
     }
     if (std::strcmp(symName, "pthread_once") == 0) {
         uint32_t ctrlAddr = static_cast<uint32_t>(a0);
@@ -1157,12 +2396,12 @@ uint64_t emux_shim_call_import(
             void* target = emux_shim_lookup_target(initFn32);
             if (target) invokeGuestWithState(target, 0, 0, 0, 0, guestSp);
         }
-        return 0;
+        return ret1(0);
     }
     if (std::strcmp(symName, "pthread_getattr_np") == 0) {
         uint32_t attrAddr = static_cast<uint32_t>(a1);
         if (isGuestPtr(attrAddr)) {
-            uint32_t spTop = emux_shim_get_thread_sp();
+            uint32_t spTop = tls_guestStackTop ? tls_guestStackTop : emux_shim_get_thread_sp();
             uint32_t stackBase = (spTop > kGuestStackStride) ? (spTop - kGuestStackStride + 16u) : kGuestHeapEnd;
             uint32_t words[16] = {0};
             words[1] = stackBase;
@@ -1170,33 +2409,33 @@ uint64_t emux_shim_call_import(
             words[3] = 4096u;
             std::memcpy(g_guestArenaBase + attrAddr, words, sizeof(words));
         }
-        return 0;
+        return ret1(0);
     }
     if (std::strcmp(symName, "pthread_attr_getstack") == 0) {
-        uint32_t spTop = emux_shim_get_thread_sp();
+        uint32_t spTop = tls_guestStackTop ? tls_guestStackTop : emux_shim_get_thread_sp();
         uint32_t stackBase = (spTop > kGuestStackStride) ? (spTop - kGuestStackStride + 16u) : kGuestHeapEnd;
         uint32_t sz = kGuestStackStride;
         if (isGuestPtr(a1)) std::memcpy(g_guestArenaBase + static_cast<uint32_t>(a1), &stackBase, 4);
         if (isGuestPtr(a2)) std::memcpy(g_guestArenaBase + static_cast<uint32_t>(a2), &sz, 4);
-        return 0;
+        return ret1(0);
     }
     if (std::strcmp(symName, "pthread_attr_getstacksize") == 0) {
         uint32_t sz = kGuestStackStride;
         if (isGuestPtr(a1)) std::memcpy(g_guestArenaBase + static_cast<uint32_t>(a1), &sz, 4);
-        return 0;
+        return ret1(0);
     }
     if (std::strncmp(symName, "pthread_mutexattr_", 18) == 0 ||
         std::strncmp(symName, "pthread_condattr_", 17) == 0 ||
         std::strncmp(symName, "pthread_attr_", 13) == 0 ||
         std::strcmp(symName, "pthread_setname_np") == 0) {
-        return 0;
+        return ret1(0);
     }
     if (std::strcmp(symName, "sem_init") == 0) {
         getOrCreateGuestSem(static_cast<uint32_t>(a0), true, static_cast<int32_t>(a2));
-        return 0;
+        return ret1(0);
     }
     if (std::strcmp(symName, "sem_destroy") == 0) {
-        return 0;
+        return ret1(0);
     }
     if (std::strcmp(symName, "sem_post") == 0) {
         auto* s = getOrCreateGuestSem(static_cast<uint32_t>(a0));
@@ -1205,24 +2444,25 @@ uint64_t emux_shim_call_import(
             s->count++;
         }
         s->cv.notify_one();
-        return 0;
+        return ret1(0);
     }
     if (std::strcmp(symName, "sem_wait") == 0) {
         auto* s = getOrCreateGuestSem(static_cast<uint32_t>(a0));
         std::unique_lock<std::mutex> sl(s->mtx);
         s->cv.wait(sl, [&]() { return s->count > 0; });
         s->count--;
-        return 0;
+        return ret1(0);
     }
     if (std::strcmp(symName, "sem_trywait") == 0) {
         auto* s = getOrCreateGuestSem(static_cast<uint32_t>(a0));
         std::lock_guard<std::mutex> sl(s->mtx);
         if (s->count > 0) {
             s->count--;
-            return 0;
+            return ret1(0);
         }
         errno = EAGAIN;
-        return static_cast<uint64_t>(-1);
+        syncGuestErrnoFromHost();
+        return ret1(static_cast<uint64_t>(-1));
     }
     if (std::strcmp(symName, "sem_timedwait") == 0) {
         auto* s = getOrCreateGuestSem(static_cast<uint32_t>(a0));
@@ -1230,7 +2470,7 @@ uint64_t emux_shim_call_import(
         std::unique_lock<std::mutex> sl(s->mtx);
         if (s->count > 0) {
             s->count--;
-            return 0;
+            return ret1(0);
         }
         if (isGuestPtr(tsAddr)) {
             struct { int32_t tv_sec; int32_t tv_nsec; } ts32{};
@@ -1240,14 +2480,15 @@ uint64_t emux_shim_call_import(
             int64_t diffNs = (static_cast<int64_t>(ts32.tv_sec) - now.tv_sec) * 1000000000LL + (ts32.tv_nsec - now.tv_nsec);
             if (diffNs <= 0 || !s->cv.wait_for(sl, std::chrono::nanoseconds(diffNs), [&]() { return s->count > 0; })) {
                 errno = ETIMEDOUT;
-                return static_cast<uint64_t>(-1);
+                syncGuestErrnoFromHost();
+                return ret1(static_cast<uint64_t>(-1));
             }
             s->count--;
-            return 0;
+            return ret1(0);
         }
         s->cv.wait(sl, [&]() { return s->count > 0; });
         s->count--;
-        return 0;
+        return ret1(0);
     }
     if (std::strcmp(symName, "sem_getvalue") == 0) {
         auto* s = getOrCreateGuestSem(static_cast<uint32_t>(a0));
@@ -1256,7 +2497,7 @@ uint64_t emux_shim_call_import(
             int32_t c = s->count;
             std::memcpy(g_guestArenaBase + static_cast<uint32_t>(a1), &c, 4);
         }
-        return 0;
+        return ret1(0);
     }
     if (std::strcmp(symName, "pthread_key_create") == 0) {
         pthread_key_t k{};
@@ -1267,33 +2508,62 @@ uint64_t emux_shim_call_import(
             g_guestKeys[kid] = k;
             std::memcpy(g_guestArenaBase + static_cast<uint32_t>(a0), &kid, 4);
         }
-        return static_cast<uint64_t>(r);
+        return ret1(static_cast<uint64_t>(r));
     }
     if (std::strcmp(symName, "pthread_getspecific") == 0) {
         pthread_key_t k{};
         {
             std::lock_guard<std::mutex> lock(g_pthreadMutex);
             auto it = g_guestKeys.find(static_cast<uint32_t>(a0));
-            if (it == g_guestKeys.end()) return 0;
+            if (it == g_guestKeys.end()) return ret1(0);
             k = it->second;
         }
-        return reinterpret_cast<uint64_t>(pthread_getspecific(k));
+        return ret1(reinterpret_cast<uint64_t>(pthread_getspecific(k)));
     }
     if (std::strcmp(symName, "pthread_setspecific") == 0) {
         pthread_key_t k{};
         {
             std::lock_guard<std::mutex> lock(g_pthreadMutex);
             auto it = g_guestKeys.find(static_cast<uint32_t>(a0));
-            if (it == g_guestKeys.end()) return 22;
+            if (it == g_guestKeys.end()) return ret1(22);
             k = it->second;
         }
-        return static_cast<uint64_t>(pthread_setspecific(k, reinterpret_cast<const void*>(a1)));
+        return ret1(static_cast<uint64_t>(pthread_setspecific(k, reinterpret_cast<const void*>(a1))));
     }
 
-    // 5. Dynamic JIT support for Mono (mmap/mprotect PROT_EXEC & cacheflush)
-    if (std::strcmp(symName, "mmap") == 0) {
-        uint32_t ptr = guestCalloc(1u, static_cast<uint32_t>(a1));
-        return ptr ? static_cast<uint64_t>(ptr) : static_cast<uint64_t>(-1);
+    // 5. Dynamic JIT, Signals, OS Time / Stat / Dir / Errno support
+    if (std::strcmp(symName, "mmap") == 0 || std::strcmp(symName, "mmap64") == 0) {
+        uint32_t len = static_cast<uint32_t>(a1);
+        int flags = static_cast<int>(a3);
+        int fd = static_cast<int>(readGuestArg(4, a0, a1, a2, a3, guestSp));
+        off_t off = (std::strcmp(symName, "mmap64") == 0)
+            ? static_cast<off_t>(u32PairToU64(readGuestArg(6, a0, a1, a2, a3, guestSp), readGuestArg(7, a0, a1, a2, a3, guestSp)))
+            : static_cast<off_t>(static_cast<int32_t>(readGuestArg(5, a0, a1, a2, a3, guestSp)));
+        uint32_t ptr = guestCalloc(1u, len);
+        if (!ptr) return ret1(static_cast<uint64_t>(-1));
+        if (fd >= 0 && !(flags & MAP_ANONYMOUS) && g_guestArenaBase && len > 0) {
+            uint8_t* dst = g_guestArenaBase + ptr;
+            size_t total = 0;
+            while (total < len) {
+                ssize_t n = pread(fd, dst + total, len - total, off + static_cast<off_t>(total));
+                if (n <= 0) break;
+                total += static_cast<size_t>(n);
+            }
+        }
+        return ret1(ptr);
+    }
+    if (std::strcmp(symName, "munmap") == 0) {
+        guestFree(static_cast<uint32_t>(a0));
+        return ret1(0);
+    }
+    if (std::strcmp(symName, "madvise") == 0) {
+        uint32_t addr32 = static_cast<uint32_t>(a0);
+        uint32_t len32 = static_cast<uint32_t>(a1);
+        int advice = static_cast<int>(a2);
+        if (advice == MADV_DONTNEED && addr32 >= kGuestHeapStart && addr32 + len32 <= kGuestHeapEnd && g_guestArenaBase) {
+            std::memset(g_guestArenaBase + addr32, 0, len32);
+        }
+        return ret1(0);
     }
     if (std::strcmp(symName, "mprotect") == 0) {
         uint32_t addr32 = static_cast<uint32_t>(a0);
@@ -1302,177 +2572,597 @@ uint64_t emux_shim_call_import(
         if ((prot & PROT_EXEC) && isGuestPtr(addr32) && len32 > 0) {
             translateDynamicJitBuffer(addr32, addr32 + len32);
         }
-        return 0;
+        return ret1(0);
     }
     if (std::strcmp(symName, "__clear_cache") == 0 || std::strcmp(symName, "__aeabi_clear_cache") == 0) {
         translateDynamicJitBuffer(static_cast<uint32_t>(a0), static_cast<uint32_t>(a1));
-        return 0;
+        return ret1(0);
+    }
+    if (std::strcmp(symName, "sigaction") == 0 || std::strcmp(symName, "__sigaction") == 0 || std::strcmp(symName, "rt_sigaction") == 0) {
+        int r = installGuestSigAction(static_cast<int>(a0), static_cast<uint32_t>(a1), static_cast<uint32_t>(a2));
+        syncGuestErrnoFromHost();
+        return ret1(static_cast<uint64_t>(r));
+    }
+    if (std::strcmp(symName, "signal") == 0 || std::strcmp(symName, "bsd_signal") == 0) {
+        int sig = static_cast<int>(a0);
+        uint32_t handler = static_cast<uint32_t>(a1);
+        uint32_t prev = 0;
+        if (sig > 0 && sig < 64) {
+            std::lock_guard<std::mutex> lock(g_signalMutex);
+            prev = g_guestSigHandlers[sig].handler32;
+            g_guestSigHandlers[sig] = GuestSigActionState{handler, 0};
+            struct sigaction sa{};
+            if (handler == 1u) sa.sa_handler = SIG_IGN;
+            else if (handler == 0u) sa.sa_handler = SIG_DFL;
+            else {
+                sa.sa_sigaction = hostSignalTrampoline;
+                sa.sa_flags = SA_SIGINFO | SA_RESTART;
+            }
+            sigemptyset(&sa.sa_mask);
+            sigaction(sig, &sa, nullptr);
+        }
+        return ret1(prev);
+    }
+    if (std::strcmp(symName, "sigemptyset") == 0) {
+        if (isGuestPtr(a0) && g_guestArenaBase) std::memset(g_guestArenaBase + static_cast<uint32_t>(a0), 0, 8);
+        return ret1(0);
+    }
+    if (std::strcmp(symName, "sigfillset") == 0) {
+        if (isGuestPtr(a0) && g_guestArenaBase) std::memset(g_guestArenaBase + static_cast<uint32_t>(a0), 0xFF, 8);
+        return ret1(0);
+    }
+    if (std::strcmp(symName, "sigaddset") == 0 || std::strcmp(symName, "sigdelset") == 0 || std::strcmp(symName, "sigprocmask") == 0 || std::strcmp(symName, "sigaltstack") == 0) {
+        return ret1(0);
+    }
+    if (std::strcmp(symName, "sigismember") == 0) {
+        return ret1(0);
+    }
+    if (std::strcmp(symName, "__errno") == 0) {
+        return ret1(getGuestErrno32Ptr());
+    }
+    if (std::strcmp(symName, "sysconf") == 0) {
+        int name = static_cast<int>(a0);
+        if (name == _SC_PAGESIZE || name == _SC_PAGE_SIZE) return ret1(4096u);
+        return ret1(static_cast<uint64_t>(sysconf(name)));
+    }
+    if (std::strcmp(symName, "getauxval") == 0) {
+        unsigned long type = static_cast<unsigned long>(a0);
+        if (type == 6 /* AT_PAGESZ */) return ret1(4096u);
+        return ret1(0);
+    }
+    if (std::strcmp(symName, "sched_yield") == 0) {
+        return ret1(static_cast<uint64_t>(sched_yield()));
+    }
+    if (std::strcmp(symName, "usleep") == 0) {
+        return ret1(static_cast<uint64_t>(usleep(static_cast<useconds_t>(a0))));
+    }
+    if (std::strcmp(symName, "nanosleep") == 0) {
+        struct { int32_t tv_sec; int32_t tv_nsec; } req32{}, rem32{};
+        if (isGuestPtr(a0) && g_guestArenaBase) std::memcpy(&req32, g_guestArenaBase + static_cast<uint32_t>(a0), 8);
+        struct timespec req{req32.tv_sec, req32.tv_nsec}, rem{};
+        int r = nanosleep(&req, &rem);
+        syncGuestErrnoFromHost();
+        if (isGuestPtr(a1) && g_guestArenaBase) {
+            rem32.tv_sec = static_cast<int32_t>(rem.tv_sec);
+            rem32.tv_nsec = static_cast<int32_t>(rem.tv_nsec);
+            std::memcpy(g_guestArenaBase + static_cast<uint32_t>(a1), &rem32, 8);
+        }
+        return ret1(static_cast<uint64_t>(r));
+    }
+    if (std::strcmp(symName, "clock_gettime") == 0 || std::strcmp(symName, "clock_getres") == 0) {
+        struct timespec ts{};
+        int r = (std::strcmp(symName, "clock_gettime") == 0)
+            ? clock_gettime(static_cast<clockid_t>(a0), &ts)
+            : clock_getres(static_cast<clockid_t>(a0), &ts);
+        syncGuestErrnoFromHost();
+        if (r == 0 && isGuestPtr(a1) && g_guestArenaBase) {
+            struct { int32_t tv_sec; int32_t tv_nsec; } ts32{static_cast<int32_t>(ts.tv_sec), static_cast<int32_t>(ts.tv_nsec)};
+            std::memcpy(g_guestArenaBase + static_cast<uint32_t>(a1), &ts32, 8);
+        }
+        return ret1(static_cast<uint64_t>(r));
+    }
+    if (std::strcmp(symName, "gettimeofday") == 0) {
+        struct timeval tv{};
+        int r = gettimeofday(&tv, nullptr);
+        syncGuestErrnoFromHost();
+        if (r == 0 && isGuestPtr(a0) && g_guestArenaBase) {
+            struct { int32_t tv_sec; int32_t tv_usec; } tv32{static_cast<int32_t>(tv.tv_sec), static_cast<int32_t>(tv.tv_usec)};
+            std::memcpy(g_guestArenaBase + static_cast<uint32_t>(a0), &tv32, 8);
+        }
+        return ret1(static_cast<uint64_t>(r));
+    }
+    if (std::strcmp(symName, "stat") == 0 || std::strcmp(symName, "stat64") == 0) {
+        struct stat st{};
+        int r = stat(reinterpret_cast<const char*>(guestToHost(a0)), &st);
+        syncGuestErrnoFromHost();
+        if (r == 0) writeArm32Stat(static_cast<uint32_t>(a1), st);
+        return ret1(static_cast<uint64_t>(r));
+    }
+    if (std::strcmp(symName, "lstat") == 0 || std::strcmp(symName, "lstat64") == 0) {
+        struct stat st{};
+        int r = lstat(reinterpret_cast<const char*>(guestToHost(a0)), &st);
+        syncGuestErrnoFromHost();
+        if (r == 0) writeArm32Stat(static_cast<uint32_t>(a1), st);
+        return ret1(static_cast<uint64_t>(r));
+    }
+    if (std::strcmp(symName, "fstat") == 0 || std::strcmp(symName, "fstat64") == 0) {
+        struct stat st{};
+        int r = fstat(static_cast<int>(a0), &st);
+        syncGuestErrnoFromHost();
+        if (r == 0) writeArm32Stat(static_cast<uint32_t>(a1), st);
+        return ret1(static_cast<uint64_t>(r));
+    }
+    if (std::strcmp(symName, "statfs") == 0 || std::strcmp(symName, "fstatfs") == 0) {
+        struct statfs sf{};
+        int r = (std::strcmp(symName, "statfs") == 0)
+            ? statfs(reinterpret_cast<const char*>(guestToHost(a0)), &sf)
+            : fstatfs(static_cast<int>(a0), &sf);
+        syncGuestErrnoFromHost();
+        if (r == 0 && isGuestPtr(a1) && g_guestArenaBase) {
+            struct alignas(8) {
+                uint32_t f_type, f_bsize;
+                uint64_t f_blocks, f_bfree, f_bavail, f_files, f_ffree;
+                int32_t f_fsid[2];
+                uint32_t f_namelen, f_frsize, f_flags;
+                uint32_t f_spare[4];
+            } sf32{};
+            sf32.f_type = static_cast<uint32_t>(sf.f_type);
+            sf32.f_bsize = static_cast<uint32_t>(sf.f_bsize);
+            sf32.f_blocks = sf.f_blocks;
+            sf32.f_bfree = sf.f_bfree;
+            sf32.f_bavail = sf.f_bavail;
+            sf32.f_files = sf.f_files;
+            sf32.f_ffree = sf.f_ffree;
+            std::memcpy(sf32.f_fsid, &sf.f_fsid, 8);
+            sf32.f_namelen = static_cast<uint32_t>(sf.f_namelen);
+            sf32.f_frsize = static_cast<uint32_t>(sf.f_frsize);
+            sf32.f_flags = static_cast<uint32_t>(sf.f_flags);
+            std::memcpy(g_guestArenaBase + static_cast<uint32_t>(a1), &sf32, sizeof(sf32));
+        }
+        return ret1(static_cast<uint64_t>(r));
+    }
+    if (std::strcmp(symName, "opendir") == 0) {
+        DIR* d = opendir(reinterpret_cast<const char*>(guestToHost(a0)));
+        syncGuestErrnoFromHost();
+        return ret1(wrapDirPtr(d));
+    }
+    if (std::strcmp(symName, "readdir") == 0) {
+        DIR* d = unwrapDirPtr(a0);
+        struct dirent* de = d ? readdir(d) : nullptr;
+        syncGuestErrnoFromHost();
+        if (!de) return ret1(0);
+        uint32_t dst = guestMalloc(sizeof(struct dirent));
+        if (dst && g_guestArenaBase) {
+            std::memcpy(g_guestArenaBase + dst, de, sizeof(struct dirent));
+        }
+        return ret1(dst);
+    }
+    if (std::strcmp(symName, "closedir") == 0) {
+        DIR* d = unwrapDirPtr(a0);
+        if (!d) return ret1(static_cast<uint64_t>(-1));
+        {
+            std::lock_guard<std::mutex> lock(g_moduleMutex);
+            g_dirHandles.erase(static_cast<uint32_t>(a0));
+        }
+        int r = closedir(d);
+        syncGuestErrnoFromHost();
+        return ret1(static_cast<uint64_t>(r));
     }
 
     // 6. Dynamic linker & libc FILE* / string-returning pointer bridging
     if (std::strcmp(symName, "strdup") == 0) {
-        return copyHostStrToGuest(reinterpret_cast<const char*>(guestToHost(a0)));
+        return ret1(copyHostStrToGuest(reinterpret_cast<const char*>(guestToHost(a0))));
     }
     if (std::strcmp(symName, "getenv") == 0) {
         const char* name = reinterpret_cast<const char*>(guestToHost(a0));
-        return name ? copyHostStrToGuest(std::getenv(name)) : 0;
+        return ret1(name ? copyHostStrToGuest(std::getenv(name)) : 0);
     }
     if (std::strcmp(symName, "strerror") == 0) {
-        return copyHostStrToGuest(std::strerror(static_cast<int>(a0)));
+        return ret1(copyHostStrToGuest(std::strerror(static_cast<int>(a0))));
     }
     if (std::strcmp(symName, "fopen") == 0) {
-        return wrapFilePtr(std::fopen(
-            reinterpret_cast<const char*>(guestToHost(a0)),
-            reinterpret_cast<const char*>(guestToHost(a1))
-        ));
+        FILE* f = std::fopen(reinterpret_cast<const char*>(guestToHost(a0)), reinterpret_cast<const char*>(guestToHost(a1)));
+        syncGuestErrnoFromHost();
+        return ret1(wrapFilePtr(f));
     }
     if (std::strcmp(symName, "fdopen") == 0) {
-        return wrapFilePtr(fdopen(static_cast<int>(a0), reinterpret_cast<const char*>(guestToHost(a1))));
+        FILE* f = fdopen(static_cast<int>(a0), reinterpret_cast<const char*>(guestToHost(a1)));
+        syncGuestErrnoFromHost();
+        return ret1(wrapFilePtr(f));
     }
     if (std::strcmp(symName, "fclose") == 0) {
         FILE* f = unwrapFilePtr(a0);
-        if (!f) return static_cast<uint64_t>(EOF);
+        if (!f) return ret1(static_cast<uint64_t>(EOF));
         {
             std::lock_guard<std::mutex> lock(g_moduleMutex);
             g_fileHandles.erase(static_cast<uint32_t>(a0));
         }
-        return static_cast<uint64_t>(std::fclose(f));
+        return ret1(static_cast<uint64_t>(std::fclose(f)));
     }
     if (std::strcmp(symName, "fread") == 0) {
         FILE* f = unwrapFilePtr(a3);
-        return f ? std::fread(guestToHost(a0), static_cast<size_t>(a1), static_cast<size_t>(a2), f) : 0;
+        return ret1(f ? std::fread(guestToHost(a0), static_cast<size_t>(a1), static_cast<size_t>(a2), f) : 0);
     }
     if (std::strcmp(symName, "fwrite") == 0) {
         FILE* f = unwrapFilePtr(a3);
-        return f ? std::fwrite(guestToHost(a0), static_cast<size_t>(a1), static_cast<size_t>(a2), f) : 0;
+        return ret1(f ? std::fwrite(guestToHost(a0), static_cast<size_t>(a1), static_cast<size_t>(a2), f) : 0);
     }
     if (std::strcmp(symName, "fseek") == 0) {
         FILE* f = unwrapFilePtr(a0);
-        return f ? static_cast<uint64_t>(std::fseek(f, static_cast<long>(static_cast<int32_t>(a1)), static_cast<int>(a2))) : static_cast<uint64_t>(-1);
+        return ret1(f ? static_cast<uint64_t>(std::fseek(f, static_cast<long>(static_cast<int32_t>(a1)), static_cast<int>(a2))) : static_cast<uint64_t>(-1));
     }
     if (std::strcmp(symName, "ftell") == 0) {
         FILE* f = unwrapFilePtr(a0);
-        return f ? static_cast<uint64_t>(std::ftell(f)) : static_cast<uint64_t>(-1);
+        return ret1(f ? static_cast<uint64_t>(std::ftell(f)) : static_cast<uint64_t>(-1));
     }
     if (std::strcmp(symName, "feof") == 0) {
         FILE* f = unwrapFilePtr(a0);
-        return f ? static_cast<uint64_t>(std::feof(f)) : 1;
+        return ret1(f ? static_cast<uint64_t>(std::feof(f)) : 1);
     }
     if (std::strcmp(symName, "ferror") == 0) {
         FILE* f = unwrapFilePtr(a0);
-        return f ? static_cast<uint64_t>(std::ferror(f)) : 1;
+        return ret1(f ? static_cast<uint64_t>(std::ferror(f)) : 1);
     }
     if (std::strcmp(symName, "fflush") == 0) {
         FILE* f = unwrapFilePtr(a0);
-        return f ? static_cast<uint64_t>(std::fflush(f)) : 0;
+        return ret1(f ? static_cast<uint64_t>(std::fflush(f)) : 0);
     }
     if (std::strcmp(symName, "fgets") == 0) {
         FILE* f = unwrapFilePtr(a2);
-        if (!f || !guestToHost(a0)) return 0;
+        if (!f || !guestToHost(a0)) return ret1(0);
         char* r = std::fgets(reinterpret_cast<char*>(guestToHost(a0)), static_cast<int>(a1), f);
-        return r ? a0 : 0;
+        return ret1(r ? a0 : 0);
+    }
+    if (std::strcmp(symName, "fprintf") == 0) {
+        FILE* f = unwrapFilePtr(a0);
+        const char* fmt = reinterpret_cast<const char*>(guestToHost(a1));
+        std::string s = formatGuestPrintf(fmt, 2, a0, a1, a2, a3, guestSp);
+        if (f) std::fwrite(s.data(), 1, s.size(), f);
+        return ret1(s.size());
     }
     if (std::strcmp(symName, "dlopen") == 0) {
         const char* path = reinterpret_cast<const char*>(guestToHost(a0));
         void* h = dlopen(path, static_cast<int>(a1));
-        if (!h) return 0;
+        if (!h) return ret1(0);
         std::lock_guard<std::mutex> lock(g_moduleMutex);
         uint32_t tok = kDlopenTokenBase + g_nextDlopenId * 4u;
         g_nextDlopenId++;
         g_dlopenHandles[tok] = h;
-        return tok;
+        return ret1(tok);
     }
-    if (std::strcmp(symName, "dlsym") == 0) {
-        const char* targetSym = reinterpret_cast<const char*>(guestToHost(a1));
-        if (!targetSym) return 0;
+    if (std::strcmp(symName, "dlsym") == 0 || std::strcmp(symName, "eglGetProcAddress") == 0) {
+        const char* targetSym = reinterpret_cast<const char*>(guestToHost(std::strcmp(symName, "dlsym") == 0 ? a1 : a0));
+        if (!targetSym) return ret1(0);
         std::lock_guard<std::mutex> lock(g_moduleMutex);
         auto expIt = g_guestExports.find(targetSym);
         if (expIt != g_guestExports.end()) {
-            return expIt->second;
+            return ret1(expIt->second);
         }
-        return internImportTokenLocked(targetSym);
+        return ret1(internImportTokenLocked(targetSym));
     }
 
     // 6b. ARM32 softfp -> AArch64 AAPCS64 float/double ABI marshaling (libm & GLESv2)
-    if (std::strcmp(symName, "sinf") == 0)   return f32ToU64(std::sin(u32ToF32(a0)));
-    if (std::strcmp(symName, "cosf") == 0)   return f32ToU64(std::cos(u32ToF32(a0)));
-    if (std::strcmp(symName, "tanf") == 0)   return f32ToU64(std::tan(u32ToF32(a0)));
-    if (std::strcmp(symName, "asinf") == 0)  return f32ToU64(std::asin(u32ToF32(a0)));
-    if (std::strcmp(symName, "acosf") == 0)  return f32ToU64(std::acos(u32ToF32(a0)));
-    if (std::strcmp(symName, "atanf") == 0)  return f32ToU64(std::atan(u32ToF32(a0)));
-    if (std::strcmp(symName, "atan2f") == 0) return f32ToU64(std::atan2(u32ToF32(a0), u32ToF32(a1)));
-    if (std::strcmp(symName, "sqrtf") == 0)  return f32ToU64(std::sqrt(u32ToF32(a0)));
-    if (std::strcmp(symName, "powf") == 0)   return f32ToU64(std::pow(u32ToF32(a0), u32ToF32(a1)));
-    if (std::strcmp(symName, "expf") == 0)   return f32ToU64(std::exp(u32ToF32(a0)));
-    if (std::strcmp(symName, "exp2f") == 0)  return f32ToU64(std::exp2(u32ToF32(a0)));
-    if (std::strcmp(symName, "logf") == 0)   return f32ToU64(std::log(u32ToF32(a0)));
-    if (std::strcmp(symName, "log2f") == 0)  return f32ToU64(std::log2(u32ToF32(a0)));
-    if (std::strcmp(symName, "log10f") == 0) return f32ToU64(std::log10(u32ToF32(a0)));
-    if (std::strcmp(symName, "floorf") == 0) return f32ToU64(std::floor(u32ToF32(a0)));
-    if (std::strcmp(symName, "ceilf") == 0)  return f32ToU64(std::ceil(u32ToF32(a0)));
-    if (std::strcmp(symName, "roundf") == 0) return f32ToU64(std::round(u32ToF32(a0)));
-    if (std::strcmp(symName, "truncf") == 0) return f32ToU64(std::trunc(u32ToF32(a0)));
-    if (std::strcmp(symName, "fabsf") == 0)  return f32ToU64(std::fabs(u32ToF32(a0)));
-    if (std::strcmp(symName, "fmodf") == 0)  return f32ToU64(std::fmod(u32ToF32(a0), u32ToF32(a1)));
-    if (std::strcmp(symName, "hypotf") == 0) return f32ToU64(std::hypot(u32ToF32(a0), u32ToF32(a1)));
-    if (std::strcmp(symName, "sinhf") == 0)  return f32ToU64(std::sinh(u32ToF32(a0)));
-    if (std::strcmp(symName, "coshf") == 0)  return f32ToU64(std::cosh(u32ToF32(a0)));
-    if (std::strcmp(symName, "tanhf") == 0)  return f32ToU64(std::tanh(u32ToF32(a0)));
-    if (std::strcmp(symName, "ldexpf") == 0) return f32ToU64(std::ldexp(u32ToF32(a0), static_cast<int>(a1)));
+    if (std::strcmp(symName, "sinf") == 0)   return ret1(f32ToU64(std::sin(u32ToF32(a0))));
+    if (std::strcmp(symName, "cosf") == 0)   return ret1(f32ToU64(std::cos(u32ToF32(a0))));
+    if (std::strcmp(symName, "tanf") == 0)   return ret1(f32ToU64(std::tan(u32ToF32(a0))));
+    if (std::strcmp(symName, "asinf") == 0)  return ret1(f32ToU64(std::asin(u32ToF32(a0))));
+    if (std::strcmp(symName, "acosf") == 0)  return ret1(f32ToU64(std::acos(u32ToF32(a0))));
+    if (std::strcmp(symName, "atanf") == 0)  return ret1(f32ToU64(std::atan(u32ToF32(a0))));
+    if (std::strcmp(symName, "atan2f") == 0) return ret1(f32ToU64(std::atan2(u32ToF32(a0), u32ToF32(a1))));
+    if (std::strcmp(symName, "sqrtf") == 0)  return ret1(f32ToU64(std::sqrt(u32ToF32(a0))));
+    if (std::strcmp(symName, "powf") == 0)   return ret1(f32ToU64(std::pow(u32ToF32(a0), u32ToF32(a1))));
+    if (std::strcmp(symName, "expf") == 0)   return ret1(f32ToU64(std::exp(u32ToF32(a0))));
+    if (std::strcmp(symName, "exp2f") == 0)  return ret1(f32ToU64(std::exp2(u32ToF32(a0))));
+    if (std::strcmp(symName, "logf") == 0)   return ret1(f32ToU64(std::log(u32ToF32(a0))));
+    if (std::strcmp(symName, "log2f") == 0)  return ret1(f32ToU64(std::log2(u32ToF32(a0))));
+    if (std::strcmp(symName, "log10f") == 0) return ret1(f32ToU64(std::log10(u32ToF32(a0))));
+    if (std::strcmp(symName, "floorf") == 0) return ret1(f32ToU64(std::floor(u32ToF32(a0))));
+    if (std::strcmp(symName, "ceilf") == 0)  return ret1(f32ToU64(std::ceil(u32ToF32(a0))));
+    if (std::strcmp(symName, "roundf") == 0) return ret1(f32ToU64(std::round(u32ToF32(a0))));
+    if (std::strcmp(symName, "truncf") == 0) return ret1(f32ToU64(std::trunc(u32ToF32(a0))));
+    if (std::strcmp(symName, "fabsf") == 0)  return ret1(f32ToU64(std::fabs(u32ToF32(a0))));
+    if (std::strcmp(symName, "fmodf") == 0)  return ret1(f32ToU64(std::fmod(u32ToF32(a0), u32ToF32(a1))));
+    if (std::strcmp(symName, "hypotf") == 0) return ret1(f32ToU64(std::hypot(u32ToF32(a0), u32ToF32(a1))));
+    if (std::strcmp(symName, "sinhf") == 0)  return ret1(f32ToU64(std::sinh(u32ToF32(a0))));
+    if (std::strcmp(symName, "coshf") == 0)  return ret1(f32ToU64(std::cosh(u32ToF32(a0))));
+    if (std::strcmp(symName, "tanhf") == 0)  return ret1(f32ToU64(std::tanh(u32ToF32(a0))));
+    if (std::strcmp(symName, "ldexpf") == 0) return ret1(f32ToU64(std::ldexp(u32ToF32(a0), static_cast<int>(a1))));
+    if (std::strcmp(symName, "__isnanf") == 0) return ret1(std::isnan(u32ToF32(a0)) ? 1u : 0u);
+
+    if (std::strcmp(symName, "sin") == 0)   return f64ToRet2(std::sin(u64PairToF64(a0, a1)));
+    if (std::strcmp(symName, "cos") == 0)   return f64ToRet2(std::cos(u64PairToF64(a0, a1)));
+    if (std::strcmp(symName, "tan") == 0)   return f64ToRet2(std::tan(u64PairToF64(a0, a1)));
+    if (std::strcmp(symName, "asin") == 0)  return f64ToRet2(std::asin(u64PairToF64(a0, a1)));
+    if (std::strcmp(symName, "acos") == 0)  return f64ToRet2(std::acos(u64PairToF64(a0, a1)));
+    if (std::strcmp(symName, "atan") == 0)  return f64ToRet2(std::atan(u64PairToF64(a0, a1)));
+    if (std::strcmp(symName, "atan2") == 0) return f64ToRet2(std::atan2(u64PairToF64(a0, a1), u64PairToF64(a2, a3)));
+    if (std::strcmp(symName, "sqrt") == 0)  return f64ToRet2(std::sqrt(u64PairToF64(a0, a1)));
+    if (std::strcmp(symName, "pow") == 0)   return f64ToRet2(std::pow(u64PairToF64(a0, a1), u64PairToF64(a2, a3)));
+    if (std::strcmp(symName, "exp") == 0)   return f64ToRet2(std::exp(u64PairToF64(a0, a1)));
+    if (std::strcmp(symName, "exp2") == 0)  return f64ToRet2(std::exp2(u64PairToF64(a0, a1)));
+    if (std::strcmp(symName, "log") == 0)   return f64ToRet2(std::log(u64PairToF64(a0, a1)));
+    if (std::strcmp(symName, "log2") == 0)  return f64ToRet2(std::log2(u64PairToF64(a0, a1)));
+    if (std::strcmp(symName, "log10") == 0) return f64ToRet2(std::log10(u64PairToF64(a0, a1)));
+    if (std::strcmp(symName, "floor") == 0) return f64ToRet2(std::floor(u64PairToF64(a0, a1)));
+    if (std::strcmp(symName, "ceil") == 0)  return f64ToRet2(std::ceil(u64PairToF64(a0, a1)));
+    if (std::strcmp(symName, "round") == 0) return f64ToRet2(std::round(u64PairToF64(a0, a1)));
+    if (std::strcmp(symName, "trunc") == 0) return f64ToRet2(std::trunc(u64PairToF64(a0, a1)));
+    if (std::strcmp(symName, "fabs") == 0)  return f64ToRet2(std::fabs(u64PairToF64(a0, a1)));
+    if (std::strcmp(symName, "fmod") == 0)  return f64ToRet2(std::fmod(u64PairToF64(a0, a1), u64PairToF64(a2, a3)));
+    if (std::strcmp(symName, "hypot") == 0) return f64ToRet2(std::hypot(u64PairToF64(a0, a1), u64PairToF64(a2, a3)));
+    if (std::strcmp(symName, "sinh") == 0)  return f64ToRet2(std::sinh(u64PairToF64(a0, a1)));
+    if (std::strcmp(symName, "cosh") == 0)  return f64ToRet2(std::cosh(u64PairToF64(a0, a1)));
+    if (std::strcmp(symName, "tanh") == 0)  return f64ToRet2(std::tanh(u64PairToF64(a0, a1)));
+    if (std::strcmp(symName, "ldexp") == 0) return f64ToRet2(std::ldexp(u64PairToF64(a0, a1), static_cast<int>(a2)));
+    if (std::strcmp(symName, "isnan") == 0 || std::strcmp(symName, "__isnan") == 0) return ret1(std::isnan(u64PairToF64(a0, a1)) ? 1u : 0u);
+    if (std::strcmp(symName, "isinf") == 0 || std::strcmp(symName, "__isinf") == 0) return ret1(std::isinf(u64PairToF64(a0, a1)) ? 1u : 0u);
+    if (std::strcmp(symName, "isfinite") == 0) return ret1(std::isfinite(u64PairToF64(a0, a1)) ? 1u : 0u);
+
+    // 6c. Android NDK 32->64 opaque handle wrappers & EGL/GLES handle safe forwarding
+    if (std::strcmp(symName, "AAssetManager_fromJava") == 0) {
+        return ret1(wrapNdkPtr(AAssetManager_fromJava(resolveJniEnvFrom32(a0), unwrapJniHandle<jobject>(a1))));
+    }
+    if (std::strcmp(symName, "AAssetManager_openDir") == 0) {
+        return ret1(wrapNdkPtr(AAssetManager_openDir(unwrapNdkPtr<AAssetManager*>(a0), reinterpret_cast<const char*>(guestToHost(a1)))));
+    }
+    if (std::strcmp(symName, "AAssetManager_open") == 0) {
+        return ret1(wrapNdkPtr(AAssetManager_open(unwrapNdkPtr<AAssetManager*>(a0), reinterpret_cast<const char*>(guestToHost(a1)), static_cast<int>(a2))));
+    }
+    if (std::strcmp(symName, "AAssetDir_getNextFileName") == 0) {
+        const char* nm = AAssetDir_getNextFileName(unwrapNdkPtr<AAssetDir*>(a0));
+        return ret1(copyHostStrToGuest(nm));
+    }
+    if (std::strcmp(symName, "AAssetDir_rewind") == 0) {
+        AAssetDir_rewind(unwrapNdkPtr<AAssetDir*>(a0));
+        return ret1(0);
+    }
+    if (std::strcmp(symName, "AAssetDir_close") == 0) {
+        AAssetDir_close(unwrapNdkPtr<AAssetDir*>(a0));
+        return ret1(0);
+    }
+    if (std::strcmp(symName, "AAsset_read") == 0) {
+        return ret1(static_cast<uint64_t>(AAsset_read(unwrapNdkPtr<AAsset*>(a0), guestToHost(a1), static_cast<size_t>(a2))));
+    }
+    if (std::strcmp(symName, "AAsset_seek") == 0) {
+        return ret1(static_cast<uint64_t>(AAsset_seek(unwrapNdkPtr<AAsset*>(a0), static_cast<off_t>(static_cast<int32_t>(a1)), static_cast<int>(a2))));
+    }
+    if (std::strcmp(symName, "AAsset_seek64") == 0) {
+        uint32_t idx = 1;
+        off64_t off = static_cast<off64_t>(readGuestU64AlignedArg(idx, a0, a1, a2, a3, guestSp));
+        int whence = static_cast<int>(readGuestArg(idx, a0, a1, a2, a3, guestSp));
+        return s64ToRet2(AAsset_seek64(unwrapNdkPtr<AAsset*>(a0), off, whence));
+    }
+    if (std::strcmp(symName, "AAsset_close") == 0) {
+        AAsset* asset = unwrapNdkPtr<AAsset*>(a0);
+        uint32_t cached = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_moduleMutex);
+            auto it = g_assetBufferCache.find(asset);
+            if (it != g_assetBufferCache.end()) {
+                cached = it->second;
+                g_assetBufferCache.erase(it);
+            }
+        }
+        if (cached) guestFree(cached);
+        if (asset) AAsset_close(asset);
+        return ret1(0);
+    }
+    if (std::strcmp(symName, "AAsset_getBuffer") == 0) {
+        AAsset* asset = unwrapNdkPtr<AAsset*>(a0);
+        if (!asset) return ret1(0);
+        {
+            std::lock_guard<std::mutex> lock(g_moduleMutex);
+            auto it = g_assetBufferCache.find(asset);
+            if (it != g_assetBufferCache.end()) return ret1(it->second);
+        }
+        const void* buf = AAsset_getBuffer(asset);
+        off_t len = AAsset_getLength(asset);
+        if (!buf || len <= 0) return ret1(0);
+        uint32_t gPtr = guestMalloc(static_cast<uint32_t>(len));
+        if (gPtr && g_guestArenaBase) {
+            std::memcpy(g_guestArenaBase + gPtr, buf, static_cast<size_t>(len));
+            std::lock_guard<std::mutex> lock(g_moduleMutex);
+            g_assetBufferCache[asset] = gPtr;
+        }
+        return ret1(gPtr);
+    }
+    if (std::strcmp(symName, "AAsset_getLength") == 0) return ret1(static_cast<uint64_t>(AAsset_getLength(unwrapNdkPtr<AAsset*>(a0))));
+    if (std::strcmp(symName, "AAsset_getLength64") == 0) return s64ToRet2(AAsset_getLength64(unwrapNdkPtr<AAsset*>(a0)));
+    if (std::strcmp(symName, "AAsset_getRemainingLength") == 0) return ret1(static_cast<uint64_t>(AAsset_getRemainingLength(unwrapNdkPtr<AAsset*>(a0))));
+    if (std::strcmp(symName, "AAsset_getRemainingLength64") == 0) return s64ToRet2(AAsset_getRemainingLength64(unwrapNdkPtr<AAsset*>(a0)));
+    if (std::strcmp(symName, "AAsset_openFileDescriptor") == 0) {
+        off_t start = 0, len = 0;
+        int fd = AAsset_openFileDescriptor(unwrapNdkPtr<AAsset*>(a0), &start, &len);
+        if (isGuestPtr(a1) && g_guestArenaBase) { int32_t s32 = static_cast<int32_t>(start); std::memcpy(g_guestArenaBase + static_cast<uint32_t>(a1), &s32, 4); }
+        if (isGuestPtr(a2) && g_guestArenaBase) { int32_t l32 = static_cast<int32_t>(len); std::memcpy(g_guestArenaBase + static_cast<uint32_t>(a2), &l32, 4); }
+        return ret1(static_cast<uint64_t>(fd));
+    }
+    if (std::strcmp(symName, "AAsset_openFileDescriptor64") == 0) {
+        off64_t start = 0, len = 0;
+        int fd = AAsset_openFileDescriptor64(unwrapNdkPtr<AAsset*>(a0), &start, &len);
+        if (isGuestPtr(a1) && g_guestArenaBase) std::memcpy(g_guestArenaBase + static_cast<uint32_t>(a1), &start, 8);
+        if (isGuestPtr(a2) && g_guestArenaBase) std::memcpy(g_guestArenaBase + static_cast<uint32_t>(a2), &len, 8);
+        return ret1(static_cast<uint64_t>(fd));
+    }
+    if (std::strcmp(symName, "AAsset_isAllocated") == 0) return ret1(static_cast<uint64_t>(AAsset_isAllocated(unwrapNdkPtr<AAsset*>(a0))));
+    if (std::strcmp(symName, "ANativeWindow_fromSurface") == 0) {
+        return ret1(wrapNdkPtr(ANativeWindow_fromSurface(resolveJniEnvFrom32(a0), unwrapJniHandle<jobject>(a1))));
+    }
+    if (std::strcmp(symName, "ANativeWindow_acquire") == 0) { ANativeWindow_acquire(unwrapNdkPtr<ANativeWindow*>(a0)); return ret1(0); }
+    if (std::strcmp(symName, "ANativeWindow_release") == 0) { ANativeWindow_release(unwrapNdkPtr<ANativeWindow*>(a0)); return ret1(0); }
+    if (std::strcmp(symName, "ANativeWindow_getWidth") == 0) return ret1(static_cast<uint64_t>(ANativeWindow_getWidth(unwrapNdkPtr<ANativeWindow*>(a0))));
+    if (std::strcmp(symName, "ANativeWindow_getHeight") == 0) return ret1(static_cast<uint64_t>(ANativeWindow_getHeight(unwrapNdkPtr<ANativeWindow*>(a0))));
+    if (std::strcmp(symName, "ANativeWindow_getFormat") == 0) return ret1(static_cast<uint64_t>(ANativeWindow_getFormat(unwrapNdkPtr<ANativeWindow*>(a0))));
+    if (std::strcmp(symName, "ANativeWindow_setBuffersGeometry") == 0) {
+        return ret1(static_cast<uint64_t>(ANativeWindow_setBuffersGeometry(unwrapNdkPtr<ANativeWindow*>(a0), static_cast<int32_t>(a1), static_cast<int32_t>(a2), static_cast<int32_t>(a3))));
+    }
+    if (std::strcmp(symName, "AConfiguration_new") == 0) return ret1(wrapNdkPtr(AConfiguration_new()));
+    if (std::strcmp(symName, "AConfiguration_delete") == 0) { AConfiguration_delete(unwrapNdkPtr<AConfiguration*>(a0)); return ret1(0); }
+    if (std::strcmp(symName, "AConfiguration_fromAssetManager") == 0) { AConfiguration_fromAssetManager(unwrapNdkPtr<AConfiguration*>(a0), unwrapNdkPtr<AAssetManager*>(a1)); return ret1(0); }
+    if (std::strcmp(symName, "AConfiguration_getLanguage") == 0) { AConfiguration_getLanguage(unwrapNdkPtr<AConfiguration*>(a0), reinterpret_cast<char*>(guestToHost(a1))); return ret1(0); }
+    if (std::strcmp(symName, "AConfiguration_getCountry") == 0) { AConfiguration_getCountry(unwrapNdkPtr<AConfiguration*>(a0), reinterpret_cast<char*>(guestToHost(a1))); return ret1(0); }
+    if (std::strcmp(symName, "AConfiguration_getOrientation") == 0) return ret1(static_cast<uint64_t>(AConfiguration_getOrientation(unwrapNdkPtr<AConfiguration*>(a0))));
+    if (std::strcmp(symName, "AConfiguration_getDensity") == 0) return ret1(static_cast<uint64_t>(AConfiguration_getDensity(unwrapNdkPtr<AConfiguration*>(a0))));
+    if (std::strcmp(symName, "AConfiguration_getSdkVersion") == 0) return ret1(static_cast<uint64_t>(AConfiguration_getSdkVersion(unwrapNdkPtr<AConfiguration*>(a0))));
+    if (std::strcmp(symName, "ALooper_forThread") == 0) return ret1(wrapNdkPtr(ALooper_forThread()));
+    if (std::strcmp(symName, "ALooper_prepare") == 0) return ret1(wrapNdkPtr(ALooper_prepare(static_cast<int>(a0))));
+    if (std::strcmp(symName, "ALooper_acquire") == 0) { ALooper_acquire(unwrapNdkPtr<ALooper*>(a0)); return ret1(0); }
+    if (std::strcmp(symName, "ALooper_release") == 0) { ALooper_release(unwrapNdkPtr<ALooper*>(a0)); return ret1(0); }
+    if (std::strcmp(symName, "ALooper_wake") == 0) { ALooper_wake(unwrapNdkPtr<ALooper*>(a0)); return ret1(0); }
+
+    // 6d. EGL pointer/config safe bridging (prevents 64-bit handle truncation & EGLConfig array size mismatch)
+    if (std::strcmp(symName, "eglGetDisplay") == 0) {
+        using Fn = void* (*)(void*);
+        auto fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "eglGetDisplay"));
+        return ret1(fn ? wrapNdkPtr(fn(guestToHost(a0))) : 0);
+    }
+    if (std::strcmp(symName, "eglInitialize") == 0) {
+        using Fn = uint32_t (*)(void*, int32_t*, int32_t*);
+        auto fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "eglInitialize"));
+        return ret1(fn ? fn(unwrapNdkPtr<void*>(a0), reinterpret_cast<int32_t*>(guestToHost(a1)), reinterpret_cast<int32_t*>(guestToHost(a2))) : 0);
+    }
+    if (std::strcmp(symName, "eglTerminate") == 0) {
+        using Fn = uint32_t (*)(void*);
+        auto fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "eglTerminate"));
+        return ret1(fn ? fn(unwrapNdkPtr<void*>(a0)) : 0);
+    }
+    if (std::strcmp(symName, "eglChooseConfig") == 0) {
+        using Fn = uint32_t (*)(void*, const int32_t*, void**, int32_t, int32_t*);
+        auto fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "eglChooseConfig"));
+        uint64_t a4 = readGuestArg(4, a0, a1, a2, a3, guestSp);
+        int32_t cfgSz = static_cast<int32_t>(a3);
+        if (!fn || cfgSz <= 0 || !isGuestPtr(a2)) return ret1(fn ? fn(unwrapNdkPtr<void*>(a0), reinterpret_cast<const int32_t*>(guestToHost(a1)), nullptr, 0, reinterpret_cast<int32_t*>(guestToHost(a4))) : 0);
+        std::vector<void*> cfgs64(static_cast<size_t>(cfgSz), nullptr);
+        int32_t count = 0;
+        uint32_t ok = fn(unwrapNdkPtr<void*>(a0), reinterpret_cast<const int32_t*>(guestToHost(a1)), cfgs64.data(), cfgSz, &count);
+        if (ok && g_guestArenaBase) {
+            for (int32_t i = 0; i < std::min(count, cfgSz); ++i) {
+                uint32_t tok = wrapNdkPtr(cfgs64[i]);
+                std::memcpy(g_guestArenaBase + static_cast<uint32_t>(a2) + static_cast<uint32_t>(i) * 4u, &tok, 4);
+            }
+            if (isGuestPtr(a4)) std::memcpy(g_guestArenaBase + static_cast<uint32_t>(a4), &count, 4);
+        }
+        return ret1(ok);
+    }
+    if (std::strcmp(symName, "eglGetConfigAttrib") == 0) {
+        using Fn = uint32_t (*)(void*, void*, int32_t, int32_t*);
+        auto fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "eglGetConfigAttrib"));
+        return ret1(fn ? fn(unwrapNdkPtr<void*>(a0), unwrapNdkPtr<void*>(a1), static_cast<int32_t>(a2), reinterpret_cast<int32_t*>(guestToHost(a3))) : 0);
+    }
+    if (std::strcmp(symName, "eglCreateWindowSurface") == 0) {
+        using Fn = void* (*)(void*, void*, void*, const int32_t*);
+        auto fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, symName));
+        return ret1(fn ? wrapNdkPtr(fn(
+            unwrapNdkPtr<void*>(a0),
+            unwrapNdkPtr<void*>(a1),
+            unwrapNdkPtr<void*>(a2),
+            reinterpret_cast<const int32_t*>(guestToHost(a3))
+        )) : 0);
+    }
+    if (std::strcmp(symName, "eglCreatePbufferSurface") == 0) {
+        using Fn = void* (*)(void*, void*, const int32_t*);
+        auto fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, symName));
+        return ret1(fn ? wrapNdkPtr(fn(
+            unwrapNdkPtr<void*>(a0),
+            unwrapNdkPtr<void*>(a1),
+            reinterpret_cast<const int32_t*>(guestToHost(a2))
+        )) : 0);
+    }
+    if (std::strcmp(symName, "eglCreateContext") == 0) {
+        using Fn = void* (*)(void*, void*, void*, const int32_t*);
+        auto fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "eglCreateContext"));
+        return ret1(fn ? wrapNdkPtr(fn(unwrapNdkPtr<void*>(a0), unwrapNdkPtr<void*>(a1), unwrapNdkPtr<void*>(a2), reinterpret_cast<const int32_t*>(guestToHost(a3)))) : 0);
+    }
+    if (std::strcmp(symName, "eglMakeCurrent") == 0) {
+        using Fn = uint32_t (*)(void*, void*, void*, void*);
+        auto fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "eglMakeCurrent"));
+        return ret1(fn ? fn(unwrapNdkPtr<void*>(a0), unwrapNdkPtr<void*>(a1), unwrapNdkPtr<void*>(a2), unwrapNdkPtr<void*>(a3)) : 0);
+    }
+    if (std::strcmp(symName, "eglSwapBuffers") == 0) {
+        using Fn = uint32_t (*)(void*, void*);
+        auto fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "eglSwapBuffers"));
+        return ret1(fn ? fn(unwrapNdkPtr<void*>(a0), unwrapNdkPtr<void*>(a1)) : 0);
+    }
+    if (std::strcmp(symName, "eglQuerySurface") == 0) {
+        using Fn = uint32_t (*)(void*, void*, int32_t, int32_t*);
+        auto fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "eglQuerySurface"));
+        return ret1(fn ? fn(unwrapNdkPtr<void*>(a0), unwrapNdkPtr<void*>(a1), static_cast<int32_t>(a2), reinterpret_cast<int32_t*>(guestToHost(a3))) : 0);
+    }
+    if (std::strcmp(symName, "eglDestroySurface") == 0 || std::strcmp(symName, "eglDestroyContext") == 0) {
+        using Fn = uint32_t (*)(void*, void*);
+        auto fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, symName));
+        return ret1(fn ? fn(unwrapNdkPtr<void*>(a0), unwrapNdkPtr<void*>(a1)) : 0);
+    }
+    if (std::strcmp(symName, "eglQueryString") == 0) {
+        using Fn = const char* (*)(void*, int32_t);
+        auto fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "eglQueryString"));
+        return ret1(fn ? copyHostStrToGuest(fn(unwrapNdkPtr<void*>(a0), static_cast<int32_t>(a1))) : 0);
+    }
+    if (std::strcmp(symName, "glGetString") == 0 || std::strcmp(symName, "glGetStringi") == 0) {
+        if (std::strcmp(symName, "glGetString") == 0) {
+            using Fn = const char* (*)(uint32_t);
+            auto fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "glGetString"));
+            return ret1(fn ? copyHostStrToGuest(fn(static_cast<uint32_t>(a0))) : 0);
+        } else {
+            using Fn = const char* (*)(uint32_t, uint32_t);
+            auto fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "glGetStringi"));
+            return ret1(fn ? copyHostStrToGuest(fn(static_cast<uint32_t>(a0), static_cast<uint32_t>(a1))) : 0);
+        }
+    }
 
     // OpenGL ES float-taking APIs (must pass float args in S0..S7, not X0..X7!)
     if (std::strcmp(symName, "glClearColor") == 0 || std::strcmp(symName, "glBlendColor") == 0) {
         auto fn = reinterpret_cast<void (*)(float, float, float, float)>(dlsym(RTLD_DEFAULT, symName));
         if (fn) fn(u32ToF32(a0), u32ToF32(a1), u32ToF32(a2), u32ToF32(a3));
-        return 0;
+        return ret1(0);
     }
     if (std::strcmp(symName, "glClearDepthf") == 0 || std::strcmp(symName, "glLineWidth") == 0) {
         auto fn = reinterpret_cast<void (*)(float)>(dlsym(RTLD_DEFAULT, symName));
         if (fn) fn(u32ToF32(a0));
-        return 0;
+        return ret1(0);
     }
     if (std::strcmp(symName, "glDepthRangef") == 0 || std::strcmp(symName, "glPolygonOffset") == 0) {
         auto fn = reinterpret_cast<void (*)(float, float)>(dlsym(RTLD_DEFAULT, symName));
         if (fn) fn(u32ToF32(a0), u32ToF32(a1));
-        return 0;
+        return ret1(0);
     }
     if (std::strcmp(symName, "glSampleCoverage") == 0) {
         auto fn = reinterpret_cast<void (*)(float, uint8_t)>(dlsym(RTLD_DEFAULT, symName));
         if (fn) fn(u32ToF32(a0), static_cast<uint8_t>(a1));
-        return 0;
+        return ret1(0);
     }
     if (std::strcmp(symName, "glUniform1f") == 0 || std::strcmp(symName, "glVertexAttrib1f") == 0) {
         auto fn = reinterpret_cast<void (*)(int32_t, float)>(dlsym(RTLD_DEFAULT, symName));
         if (fn) fn(static_cast<int32_t>(a0), u32ToF32(a1));
-        return 0;
+        return ret1(0);
     }
     if (std::strcmp(symName, "glUniform2f") == 0 || std::strcmp(symName, "glVertexAttrib2f") == 0) {
         auto fn = reinterpret_cast<void (*)(int32_t, float, float)>(dlsym(RTLD_DEFAULT, symName));
         if (fn) fn(static_cast<int32_t>(a0), u32ToF32(a1), u32ToF32(a2));
-        return 0;
+        return ret1(0);
     }
     if (std::strcmp(symName, "glUniform3f") == 0 || std::strcmp(symName, "glVertexAttrib3f") == 0) {
         auto fn = reinterpret_cast<void (*)(int32_t, float, float, float)>(dlsym(RTLD_DEFAULT, symName));
         if (fn) fn(static_cast<int32_t>(a0), u32ToF32(a1), u32ToF32(a2), u32ToF32(a3));
-        return 0;
+        return ret1(0);
     }
     if (std::strcmp(symName, "glUniform4f") == 0 || std::strcmp(symName, "glVertexAttrib4f") == 0) {
         uint64_t a4 = readGuestArg(4, a0, a1, a2, a3, guestSp);
         auto fn = reinterpret_cast<void (*)(int32_t, float, float, float, float)>(dlsym(RTLD_DEFAULT, symName));
         if (fn) fn(static_cast<int32_t>(a0), u32ToF32(a1), u32ToF32(a2), u32ToF32(a3), u32ToF32(a4));
-        return 0;
+        return ret1(0);
     }
     if (std::strcmp(symName, "glTexParameterf") == 0) {
         auto fn = reinterpret_cast<void (*)(uint32_t, uint32_t, float)>(dlsym(RTLD_DEFAULT, symName));
         if (fn) fn(static_cast<uint32_t>(a0), static_cast<uint32_t>(a1), u32ToF32(a2));
-        return 0;
+        return ret1(0);
     }
 
-    // 7. Generic 10-argument Android host forwarding (covers GLES, EGL, OpenSLES, libc, libm, libz)
+    // 7. Generic 10-argument Android host forwarding (covers GLES, OpenSLES, libc, libm, libz)
     void* sym = dlsym(RTLD_DEFAULT, symName);
     if (!sym) {
         SHIM_LOGE("Unresolved import: %s", symName);
-        return 0;
+        return ret1(0);
     }
 
     uint64_t a4 = readGuestArg(4, a0, a1, a2, a3, guestSp);
@@ -1495,13 +3185,13 @@ uint64_t emux_shim_call_import(
     if (g_guestArenaBase &&
         ret >= reinterpret_cast<uint64_t>(g_guestArenaBase) &&
         ret < reinterpret_cast<uint64_t>(g_guestArenaBase + kGuestArenaSize)) {
-        return ret - reinterpret_cast<uint64_t>(g_guestArenaBase);
+        return ret1(ret - reinterpret_cast<uint64_t>(g_guestArenaBase));
     }
-    return ret;
+    return ret1(ret);
 }
 
 __attribute__((visibility("default")))
-uint64_t emux_shim_dispatch_indirect(
+EmuxRet2 emux_shim_dispatch_indirect(
     uint32_t targetGuestAddr,
     uint64_t a0,
     uint64_t a1,
@@ -1509,6 +3199,7 @@ uint64_t emux_shim_dispatch_indirect(
     uint64_t a3,
     uint32_t guestSp
 ) {
+    GuestSpScope spScope(guestSp);
     if (targetGuestAddr >= kImportTokenBase && targetGuestAddr < kJniEnvTokenBase) {
         std::string symName;
         {
@@ -1519,7 +3210,7 @@ uint64_t emux_shim_dispatch_indirect(
         if (!symName.empty()) {
             return emux_shim_call_import(symName.c_str(), a0, a1, a2, a3, guestSp);
         }
-        return 0;
+        return ret1(0);
     }
 
     if (targetGuestAddr >= kJniEnvTokenBase && targetGuestAddr < kJavaVmTokenBase) {
@@ -1527,7 +3218,7 @@ uint64_t emux_shim_dispatch_indirect(
         return dispatchJniEnvCall(slotIdx, a0, a1, a2, a3, guestSp);
     }
 
-    if (targetGuestAddr >= kJavaVmTokenBase && targetGuestAddr < kDlopenTokenBase) {
+    if (targetGuestAddr >= kJavaVmTokenBase && targetGuestAddr < kNdkHandleTokenBase) {
         uint32_t slotIdx = (targetGuestAddr - kJavaVmTokenBase) / 4u;
         return dispatchJavaVmCall(slotIdx, a0, a1, a2);
     }
@@ -1535,7 +3226,7 @@ uint64_t emux_shim_dispatch_indirect(
     void* target = emux_shim_lookup_target(targetGuestAddr);
     if (!target) {
         SHIM_LOGE("Unresolved indirect guest target: 0x%x", targetGuestAddr);
-        return 0;
+        return ret1(0);
     }
     return invokeGuestWithState(target, a0, a1, a2, a3, guestSp);
 }
@@ -1548,8 +3239,37 @@ int64_t emux_shim_syscall(int64_t sysno, int64_t a0, int64_t a1, int64_t a2, int
         case 4:   return write(static_cast<int>(a0), guestToHost(a1), static_cast<size_t>(a2));
         case 6:   return close(static_cast<int>(a0));
         case 20:  return getpid();
+        case 78: {
+            struct timeval tv{};
+            int r = gettimeofday(&tv, nullptr);
+            if (r == 0 && isGuestPtr(a0) && g_guestArenaBase) {
+                struct { int32_t tv_sec; int32_t tv_usec; } tv32{static_cast<int32_t>(tv.tv_sec), static_cast<int32_t>(tv.tv_usec)};
+                std::memcpy(g_guestArenaBase + static_cast<uint32_t>(a0), &tv32, 8);
+            }
+            return r;
+        }
+        case 195: {
+            struct stat st{};
+            int r = stat(reinterpret_cast<const char*>(guestToHost(a0)), &st);
+            if (r == 0) writeArm32Stat(static_cast<uint32_t>(a1), st);
+            return r;
+        }
+        case 197: {
+            struct stat st{};
+            int r = fstat(static_cast<int>(a0), &st);
+            if (r == 0) writeArm32Stat(static_cast<uint32_t>(a1), st);
+            return r;
+        }
         case 224: return gettid();
-        case 263: return clock_gettime(static_cast<clockid_t>(a0), reinterpret_cast<struct timespec*>(guestToHost(a1)));
+        case 263: {
+            struct timespec ts{};
+            int r = clock_gettime(static_cast<clockid_t>(a0), &ts);
+            if (r == 0 && isGuestPtr(a1) && g_guestArenaBase) {
+                struct { int32_t tv_sec; int32_t tv_nsec; } ts32{static_cast<int32_t>(ts.tv_sec), static_cast<int32_t>(ts.tv_nsec)};
+                std::memcpy(g_guestArenaBase + static_cast<uint32_t>(a1), &ts32, 8);
+            }
+            return r;
+        }
         case 0xF0002:
             translateDynamicJitBuffer(static_cast<uint32_t>(a0), static_cast<uint32_t>(a1));
             return 0;
