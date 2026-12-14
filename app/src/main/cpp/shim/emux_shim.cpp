@@ -3487,9 +3487,25 @@ EmuxRet2 emux_shim_call_import(
         return ret1(s.size());
     }
     if (std::strcmp(symName, "dlopen") == 0) {
-        const char* path = reinterpret_cast<const char*>(guestToHost(a0));
+        const char* rawPath = reinterpret_cast<const char*>(guestToHost(a0));
+        std::string resolvedPath = rawPath ? rawPath : "";
+        if (resolvedPath.rfind("/system/lib/", 0) == 0) {
+            resolvedPath.replace(0, 12, "/system/lib64/");
+        } else if (resolvedPath.rfind("/vendor/lib/", 0) == 0) {
+            resolvedPath.replace(0, 12, "/vendor/lib64/");
+        } else if (resolvedPath.rfind("/system/vendor/lib/", 0) == 0) {
+            resolvedPath.replace(0, 19, "/system/vendor/lib64/");
+        }
+        const char* path = rawPath ? resolvedPath.c_str() : nullptr;
         void* h = dlopen(path, static_cast<int>(a1));
-        __android_log_print(ANDROID_LOG_INFO, "EmuxShim64", "dlopen(%s) -> %p", path ? path : "(null)", h);
+        if (!h && path) {
+            const char* slash = std::strrchr(path, '/');
+            if (slash && slash[1] != '\0') {
+                h = dlopen(slash + 1, static_cast<int>(a1));
+            }
+        }
+        __android_log_print(ANDROID_LOG_INFO, "EmuxShim64", "dlopen(%s -> %s) -> %p",
+                            rawPath ? rawPath : "(null)", path ? path : "(null)", h);
         if (!h) return ret1(0);
         std::lock_guard<std::mutex> lock(g_moduleMutex);
         uint32_t tok = kDlopenTokenBase + g_nextDlopenId * 4u;
