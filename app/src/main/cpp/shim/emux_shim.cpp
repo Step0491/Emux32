@@ -14,7 +14,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <cinttypes>
+#include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -106,13 +110,59 @@ std::unordered_map<void*, uint32_t> g_hostToHandle32;
 uint32_t g_nextJniHandleId = 1;
 std::unordered_map<uint32_t, const char*> g_utfStringShadowToHost;
 
+struct GuestSemaphore {
+    std::mutex mtx;
+    std::condition_variable cv;
+    int32_t count{0};
+};
+
 std::mutex g_pthreadMutex;
 std::unordered_map<uint32_t, std::recursive_mutex*> g_guestMutexes;
-std::unordered_map<uint32_t, pthread_cond_t*> g_guestConds;
+std::unordered_map<uint32_t, std::condition_variable_any*> g_guestConds;
+std::unordered_map<uint32_t, GuestSemaphore*> g_guestSems;
 std::unordered_map<uint32_t, pthread_key_t> g_guestKeys;
 std::unordered_map<uint32_t, PthreadRecord> g_guestThreads;
 uint32_t g_nextPthreadId = 100;
 uint32_t g_nextKeyId = 1;
+thread_local uint32_t tls_guestTid = 1;
+
+std::condition_variable_any* getOrCreateGuestCond(uint32_t addr) {
+    std::lock_guard<std::mutex> lock(g_pthreadMutex);
+    auto it = g_guestConds.find(addr);
+    if (it != g_guestConds.end()) return it->second;
+    auto* c = new std::condition_variable_any();
+    g_guestConds[addr] = c;
+    return c;
+}
+
+GuestSemaphore* getOrCreateGuestSem(uint32_t addr, bool reset = false, int32_t initVal = 0) {
+    std::lock_guard<std::mutex> lock(g_pthreadMutex);
+    auto it = g_guestSems.find(addr);
+    if (it != g_guestSems.end()) {
+        if (reset) {
+            std::lock_guard<std::mutex> sl(it->second->mtx);
+            it->second->count = initVal;
+        }
+        return it->second;
+    }
+    auto* s = new GuestSemaphore();
+    s->count = initVal;
+    g_guestSems[addr] = s;
+    return s;
+}
+
+inline float u32ToF32(uint64_t v) {
+    uint32_t bits = static_cast<uint32_t>(v & 0xFFFFFFFFULL);
+    float f = 0.0f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+inline uint64_t f32ToU64(float f) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &f, 4);
+    return static_cast<uint64_t>(bits);
+}
 
 std::mutex g_moduleMutex;
 std::vector<RegisteredModule> g_modules;
@@ -449,6 +499,7 @@ void translateDynamicJitBuffer(uint32_t begGuest, uint32_t endGuest) {
     gotPtr[4] = reinterpret_cast<uint64_t>(&emux_shim_dispatch_indirect);
     gotPtr[5] = reinterpret_cast<uint64_t>(&emux_shim_syscall);
     gotPtr[6] = reinterpret_cast<uint64_t>(&emux_shim_marshal_export_args);
+    gotPtr[7] = reinterpret_cast<uint64_t>(&emux_shim_lookup_target);
 
     auto* strBase = basePtr + textSizeAligned + gotBytes;
     for (size_t i = 0; i < res.importNamesUsed.size(); ++i) {
@@ -998,7 +1049,8 @@ uint64_t emux_shim_call_import(
         }
         std::lock_guard<std::mutex> lock(g_pthreadMutex);
         uint32_t tidToken = g_nextPthreadId++;
-        auto* t = new std::thread([target, arg32]() {
+        auto* t = new std::thread([target, arg32, tidToken]() {
+            tls_guestTid = tidToken;
             uint32_t sp = emux_shim_get_thread_sp();
             invokeGuestWithState(target, arg32, 0, 0, 0, sp);
         });
@@ -1046,6 +1098,164 @@ uint64_t emux_shim_call_import(
         return 0;
     }
     if (std::strcmp(symName, "pthread_mutex_destroy") == 0) {
+        return 0;
+    }
+    if (std::strcmp(symName, "pthread_cond_init") == 0) {
+        getOrCreateGuestCond(static_cast<uint32_t>(a0));
+        return 0;
+    }
+    if (std::strcmp(symName, "pthread_cond_destroy") == 0) {
+        return 0;
+    }
+    if (std::strcmp(symName, "pthread_cond_signal") == 0) {
+        getOrCreateGuestCond(static_cast<uint32_t>(a0))->notify_one();
+        return 0;
+    }
+    if (std::strcmp(symName, "pthread_cond_broadcast") == 0) {
+        getOrCreateGuestCond(static_cast<uint32_t>(a0))->notify_all();
+        return 0;
+    }
+    if (std::strcmp(symName, "pthread_cond_wait") == 0) {
+        auto* c = getOrCreateGuestCond(static_cast<uint32_t>(a0));
+        auto* m = getOrCreateGuestMutex(static_cast<uint32_t>(a1));
+        c->wait(*m);
+        return 0;
+    }
+    if (std::strcmp(symName, "pthread_cond_timedwait") == 0) {
+        auto* c = getOrCreateGuestCond(static_cast<uint32_t>(a0));
+        auto* m = getOrCreateGuestMutex(static_cast<uint32_t>(a1));
+        uint32_t tsAddr = static_cast<uint32_t>(a2);
+        if (isGuestPtr(tsAddr)) {
+            struct { int32_t tv_sec; int32_t tv_nsec; } ts32{};
+            std::memcpy(&ts32, g_guestArenaBase + tsAddr, sizeof(ts32));
+            struct timespec now{};
+            clock_gettime(CLOCK_REALTIME, &now);
+            int64_t diffNs = (static_cast<int64_t>(ts32.tv_sec) - now.tv_sec) * 1000000000LL + (ts32.tv_nsec - now.tv_nsec);
+            if (diffNs <= 0) return ETIMEDOUT;
+            auto status = c->wait_for(*m, std::chrono::nanoseconds(diffNs));
+            return (status == std::cv_status::timeout) ? ETIMEDOUT : 0;
+        }
+        c->wait(*m);
+        return 0;
+    }
+    if (std::strcmp(symName, "pthread_self") == 0) {
+        return tls_guestTid;
+    }
+    if (std::strcmp(symName, "pthread_equal") == 0) {
+        return (static_cast<uint32_t>(a0) == static_cast<uint32_t>(a1)) ? 1u : 0u;
+    }
+    if (std::strcmp(symName, "pthread_once") == 0) {
+        uint32_t ctrlAddr = static_cast<uint32_t>(a0);
+        uint32_t initFn32 = static_cast<uint32_t>(a1);
+        uint32_t done = 0;
+        if (isGuestPtr(ctrlAddr)) {
+            std::memcpy(&done, g_guestArenaBase + ctrlAddr, 4);
+        }
+        if (done == 0) {
+            uint32_t one = 1;
+            if (isGuestPtr(ctrlAddr)) std::memcpy(g_guestArenaBase + ctrlAddr, &one, 4);
+            void* target = emux_shim_lookup_target(initFn32);
+            if (target) invokeGuestWithState(target, 0, 0, 0, 0, guestSp);
+        }
+        return 0;
+    }
+    if (std::strcmp(symName, "pthread_getattr_np") == 0) {
+        uint32_t attrAddr = static_cast<uint32_t>(a1);
+        if (isGuestPtr(attrAddr)) {
+            uint32_t spTop = emux_shim_get_thread_sp();
+            uint32_t stackBase = (spTop > kGuestStackStride) ? (spTop - kGuestStackStride + 16u) : kGuestHeapEnd;
+            uint32_t words[16] = {0};
+            words[1] = stackBase;
+            words[2] = kGuestStackStride;
+            words[3] = 4096u;
+            std::memcpy(g_guestArenaBase + attrAddr, words, sizeof(words));
+        }
+        return 0;
+    }
+    if (std::strcmp(symName, "pthread_attr_getstack") == 0) {
+        uint32_t spTop = emux_shim_get_thread_sp();
+        uint32_t stackBase = (spTop > kGuestStackStride) ? (spTop - kGuestStackStride + 16u) : kGuestHeapEnd;
+        uint32_t sz = kGuestStackStride;
+        if (isGuestPtr(a1)) std::memcpy(g_guestArenaBase + static_cast<uint32_t>(a1), &stackBase, 4);
+        if (isGuestPtr(a2)) std::memcpy(g_guestArenaBase + static_cast<uint32_t>(a2), &sz, 4);
+        return 0;
+    }
+    if (std::strcmp(symName, "pthread_attr_getstacksize") == 0) {
+        uint32_t sz = kGuestStackStride;
+        if (isGuestPtr(a1)) std::memcpy(g_guestArenaBase + static_cast<uint32_t>(a1), &sz, 4);
+        return 0;
+    }
+    if (std::strncmp(symName, "pthread_mutexattr_", 18) == 0 ||
+        std::strncmp(symName, "pthread_condattr_", 17) == 0 ||
+        std::strncmp(symName, "pthread_attr_", 13) == 0 ||
+        std::strcmp(symName, "pthread_setname_np") == 0) {
+        return 0;
+    }
+    if (std::strcmp(symName, "sem_init") == 0) {
+        getOrCreateGuestSem(static_cast<uint32_t>(a0), true, static_cast<int32_t>(a2));
+        return 0;
+    }
+    if (std::strcmp(symName, "sem_destroy") == 0) {
+        return 0;
+    }
+    if (std::strcmp(symName, "sem_post") == 0) {
+        auto* s = getOrCreateGuestSem(static_cast<uint32_t>(a0));
+        {
+            std::lock_guard<std::mutex> sl(s->mtx);
+            s->count++;
+        }
+        s->cv.notify_one();
+        return 0;
+    }
+    if (std::strcmp(symName, "sem_wait") == 0) {
+        auto* s = getOrCreateGuestSem(static_cast<uint32_t>(a0));
+        std::unique_lock<std::mutex> sl(s->mtx);
+        s->cv.wait(sl, [&]() { return s->count > 0; });
+        s->count--;
+        return 0;
+    }
+    if (std::strcmp(symName, "sem_trywait") == 0) {
+        auto* s = getOrCreateGuestSem(static_cast<uint32_t>(a0));
+        std::lock_guard<std::mutex> sl(s->mtx);
+        if (s->count > 0) {
+            s->count--;
+            return 0;
+        }
+        errno = EAGAIN;
+        return static_cast<uint64_t>(-1);
+    }
+    if (std::strcmp(symName, "sem_timedwait") == 0) {
+        auto* s = getOrCreateGuestSem(static_cast<uint32_t>(a0));
+        uint32_t tsAddr = static_cast<uint32_t>(a1);
+        std::unique_lock<std::mutex> sl(s->mtx);
+        if (s->count > 0) {
+            s->count--;
+            return 0;
+        }
+        if (isGuestPtr(tsAddr)) {
+            struct { int32_t tv_sec; int32_t tv_nsec; } ts32{};
+            std::memcpy(&ts32, g_guestArenaBase + tsAddr, sizeof(ts32));
+            struct timespec now{};
+            clock_gettime(CLOCK_REALTIME, &now);
+            int64_t diffNs = (static_cast<int64_t>(ts32.tv_sec) - now.tv_sec) * 1000000000LL + (ts32.tv_nsec - now.tv_nsec);
+            if (diffNs <= 0 || !s->cv.wait_for(sl, std::chrono::nanoseconds(diffNs), [&]() { return s->count > 0; })) {
+                errno = ETIMEDOUT;
+                return static_cast<uint64_t>(-1);
+            }
+            s->count--;
+            return 0;
+        }
+        s->cv.wait(sl, [&]() { return s->count > 0; });
+        s->count--;
+        return 0;
+    }
+    if (std::strcmp(symName, "sem_getvalue") == 0) {
+        auto* s = getOrCreateGuestSem(static_cast<uint32_t>(a0));
+        if (isGuestPtr(a1)) {
+            std::lock_guard<std::mutex> sl(s->mtx);
+            int32_t c = s->count;
+            std::memcpy(g_guestArenaBase + static_cast<uint32_t>(a1), &c, 4);
+        }
         return 0;
     }
     if (std::strcmp(symName, "pthread_key_create") == 0) {
@@ -1181,6 +1391,81 @@ uint64_t emux_shim_call_import(
             return expIt->second;
         }
         return internImportTokenLocked(targetSym);
+    }
+
+    // 6b. ARM32 softfp -> AArch64 AAPCS64 float/double ABI marshaling (libm & GLESv2)
+    if (std::strcmp(symName, "sinf") == 0)   return f32ToU64(std::sin(u32ToF32(a0)));
+    if (std::strcmp(symName, "cosf") == 0)   return f32ToU64(std::cos(u32ToF32(a0)));
+    if (std::strcmp(symName, "tanf") == 0)   return f32ToU64(std::tan(u32ToF32(a0)));
+    if (std::strcmp(symName, "asinf") == 0)  return f32ToU64(std::asin(u32ToF32(a0)));
+    if (std::strcmp(symName, "acosf") == 0)  return f32ToU64(std::acos(u32ToF32(a0)));
+    if (std::strcmp(symName, "atanf") == 0)  return f32ToU64(std::atan(u32ToF32(a0)));
+    if (std::strcmp(symName, "atan2f") == 0) return f32ToU64(std::atan2(u32ToF32(a0), u32ToF32(a1)));
+    if (std::strcmp(symName, "sqrtf") == 0)  return f32ToU64(std::sqrt(u32ToF32(a0)));
+    if (std::strcmp(symName, "powf") == 0)   return f32ToU64(std::pow(u32ToF32(a0), u32ToF32(a1)));
+    if (std::strcmp(symName, "expf") == 0)   return f32ToU64(std::exp(u32ToF32(a0)));
+    if (std::strcmp(symName, "exp2f") == 0)  return f32ToU64(std::exp2(u32ToF32(a0)));
+    if (std::strcmp(symName, "logf") == 0)   return f32ToU64(std::log(u32ToF32(a0)));
+    if (std::strcmp(symName, "log2f") == 0)  return f32ToU64(std::log2(u32ToF32(a0)));
+    if (std::strcmp(symName, "log10f") == 0) return f32ToU64(std::log10(u32ToF32(a0)));
+    if (std::strcmp(symName, "floorf") == 0) return f32ToU64(std::floor(u32ToF32(a0)));
+    if (std::strcmp(symName, "ceilf") == 0)  return f32ToU64(std::ceil(u32ToF32(a0)));
+    if (std::strcmp(symName, "roundf") == 0) return f32ToU64(std::round(u32ToF32(a0)));
+    if (std::strcmp(symName, "truncf") == 0) return f32ToU64(std::trunc(u32ToF32(a0)));
+    if (std::strcmp(symName, "fabsf") == 0)  return f32ToU64(std::fabs(u32ToF32(a0)));
+    if (std::strcmp(symName, "fmodf") == 0)  return f32ToU64(std::fmod(u32ToF32(a0), u32ToF32(a1)));
+    if (std::strcmp(symName, "hypotf") == 0) return f32ToU64(std::hypot(u32ToF32(a0), u32ToF32(a1)));
+    if (std::strcmp(symName, "sinhf") == 0)  return f32ToU64(std::sinh(u32ToF32(a0)));
+    if (std::strcmp(symName, "coshf") == 0)  return f32ToU64(std::cosh(u32ToF32(a0)));
+    if (std::strcmp(symName, "tanhf") == 0)  return f32ToU64(std::tanh(u32ToF32(a0)));
+    if (std::strcmp(symName, "ldexpf") == 0) return f32ToU64(std::ldexp(u32ToF32(a0), static_cast<int>(a1)));
+
+    // OpenGL ES float-taking APIs (must pass float args in S0..S7, not X0..X7!)
+    if (std::strcmp(symName, "glClearColor") == 0 || std::strcmp(symName, "glBlendColor") == 0) {
+        auto fn = reinterpret_cast<void (*)(float, float, float, float)>(dlsym(RTLD_DEFAULT, symName));
+        if (fn) fn(u32ToF32(a0), u32ToF32(a1), u32ToF32(a2), u32ToF32(a3));
+        return 0;
+    }
+    if (std::strcmp(symName, "glClearDepthf") == 0 || std::strcmp(symName, "glLineWidth") == 0) {
+        auto fn = reinterpret_cast<void (*)(float)>(dlsym(RTLD_DEFAULT, symName));
+        if (fn) fn(u32ToF32(a0));
+        return 0;
+    }
+    if (std::strcmp(symName, "glDepthRangef") == 0 || std::strcmp(symName, "glPolygonOffset") == 0) {
+        auto fn = reinterpret_cast<void (*)(float, float)>(dlsym(RTLD_DEFAULT, symName));
+        if (fn) fn(u32ToF32(a0), u32ToF32(a1));
+        return 0;
+    }
+    if (std::strcmp(symName, "glSampleCoverage") == 0) {
+        auto fn = reinterpret_cast<void (*)(float, uint8_t)>(dlsym(RTLD_DEFAULT, symName));
+        if (fn) fn(u32ToF32(a0), static_cast<uint8_t>(a1));
+        return 0;
+    }
+    if (std::strcmp(symName, "glUniform1f") == 0 || std::strcmp(symName, "glVertexAttrib1f") == 0) {
+        auto fn = reinterpret_cast<void (*)(int32_t, float)>(dlsym(RTLD_DEFAULT, symName));
+        if (fn) fn(static_cast<int32_t>(a0), u32ToF32(a1));
+        return 0;
+    }
+    if (std::strcmp(symName, "glUniform2f") == 0 || std::strcmp(symName, "glVertexAttrib2f") == 0) {
+        auto fn = reinterpret_cast<void (*)(int32_t, float, float)>(dlsym(RTLD_DEFAULT, symName));
+        if (fn) fn(static_cast<int32_t>(a0), u32ToF32(a1), u32ToF32(a2));
+        return 0;
+    }
+    if (std::strcmp(symName, "glUniform3f") == 0 || std::strcmp(symName, "glVertexAttrib3f") == 0) {
+        auto fn = reinterpret_cast<void (*)(int32_t, float, float, float)>(dlsym(RTLD_DEFAULT, symName));
+        if (fn) fn(static_cast<int32_t>(a0), u32ToF32(a1), u32ToF32(a2), u32ToF32(a3));
+        return 0;
+    }
+    if (std::strcmp(symName, "glUniform4f") == 0 || std::strcmp(symName, "glVertexAttrib4f") == 0) {
+        uint64_t a4 = readGuestArg(4, a0, a1, a2, a3, guestSp);
+        auto fn = reinterpret_cast<void (*)(int32_t, float, float, float, float)>(dlsym(RTLD_DEFAULT, symName));
+        if (fn) fn(static_cast<int32_t>(a0), u32ToF32(a1), u32ToF32(a2), u32ToF32(a3), u32ToF32(a4));
+        return 0;
+    }
+    if (std::strcmp(symName, "glTexParameterf") == 0) {
+        auto fn = reinterpret_cast<void (*)(uint32_t, uint32_t, float)>(dlsym(RTLD_DEFAULT, symName));
+        if (fn) fn(static_cast<uint32_t>(a0), static_cast<uint32_t>(a1), u32ToF32(a2));
+        return 0;
     }
 
     // 7. Generic 10-argument Android host forwarding (covers GLES, EGL, OpenSLES, libc, libm, libz)

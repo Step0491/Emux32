@@ -62,7 +62,8 @@ public:
     static constexpr uint32_t kGotDispatchIndirect = 4;
     static constexpr uint32_t kGotSyscall          = 5;
     static constexpr uint32_t kGotMarshalExport    = 6;
-    static constexpr uint32_t kGotCount            = 7;
+    static constexpr uint32_t kGotLookupTarget     = 7;
+    static constexpr uint32_t kGotCount            = 8;
 
     A64EmitResult emitFromElf32(const Elf32Image& image);
 
@@ -95,6 +96,10 @@ private:
     void emitMul32(uint8_t rd, uint8_t rn, uint8_t rm);
     void emitMadd32(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra);
     void emitMsub32(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra);
+    void emitUmull32(uint8_t rdHi, uint8_t rdLo, uint8_t rn, uint8_t rm, bool isSigned);
+    void emitLdaxr32(uint8_t rt, uint8_t rn);
+    void emitStlxr32(uint8_t rs, uint8_t rt, uint8_t rn);
+    void emitDmbIsh();
     void emitUdiv32(uint8_t rd, uint8_t rn, uint8_t rm);
     void emitSdiv32(uint8_t rd, uint8_t rn, uint8_t rm);
     void emitClz32(uint8_t rd, uint8_t rn);
@@ -127,6 +132,7 @@ private:
     void emitFmul(uint8_t vd, uint8_t vn, uint8_t vm, bool isDouble);
     void emitFdiv(uint8_t vd, uint8_t vn, uint8_t vm, bool isDouble);
     void emitFmadd32(uint8_t sd, uint8_t sn, uint8_t sm, uint8_t sa);
+    void emitFmsub32(uint8_t sd, uint8_t sn, uint8_t sm, uint8_t sa);
     void emitFabs(uint8_t vd, uint8_t vn, bool isDouble);
     void emitFneg(uint8_t vd, uint8_t vn, bool isDouble);
     void emitFsqrt(uint8_t vd, uint8_t vn, bool isDouble);

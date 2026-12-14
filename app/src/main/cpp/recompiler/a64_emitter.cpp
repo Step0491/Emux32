@@ -214,6 +214,28 @@ void A64Emitter::emitMsub32(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra) {
     emitU32(0x1B008000u | ((rm & 31u) << 16) | ((ra & 31u) << 10) | ((rn & 31u) << 5) | (rd & 31u));
 }
 
+void A64Emitter::emitUmull32(uint8_t rdHi, uint8_t rdLo, uint8_t rn, uint8_t rm, bool isSigned) {
+    // X16 = (uint64_t/int64_t)Wn * Wm
+    uint32_t op = isSigned ? 0x9B207C00u : 0x9BA07C00u;
+    emitU32(op | ((rm & 31u) << 16) | ((rn & 31u) << 5) | kScratch0);
+    // RdLo = W16
+    emitMovReg32(rdLo, kScratch0);
+    // RdHi = (X16 >> 32)
+    emitU32(0xD360FC00u | (static_cast<uint32_t>(kScratch0) << 5) | (rdHi & 31u));
+}
+
+void A64Emitter::emitLdaxr32(uint8_t rt, uint8_t rn) {
+    emitU32(0x885FFC00u | ((rn & 31u) << 5) | (rt & 31u));
+}
+
+void A64Emitter::emitStlxr32(uint8_t rs, uint8_t rt, uint8_t rn) {
+    emitU32(0x8800FC00u | ((rs & 31u) << 16) | ((rn & 31u) << 5) | (rt & 31u));
+}
+
+void A64Emitter::emitDmbIsh() {
+    emitU32(0xD5033BBFu);
+}
+
 void A64Emitter::emitUdiv32(uint8_t rd, uint8_t rn, uint8_t rm) {
     emitU32(0x1AC00800u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
 }
@@ -346,6 +368,10 @@ void A64Emitter::emitFdiv(uint8_t vd, uint8_t vn, uint8_t vm, bool isDouble) {
 
 void A64Emitter::emitFmadd32(uint8_t sd, uint8_t sn, uint8_t sm, uint8_t sa) {
     emitU32(0x1F000000u | ((sm & 31u) << 16) | ((sa & 31u) << 10) | ((sn & 31u) << 5) | (sd & 31u));
+}
+
+void A64Emitter::emitFmsub32(uint8_t sd, uint8_t sn, uint8_t sm, uint8_t sa) {
+    emitU32(0x1F008000u | ((sm & 31u) << 16) | ((sa & 31u) << 10) | ((sn & 31u) << 5) | (sd & 31u));
 }
 
 void A64Emitter::emitFabs(uint8_t vd, uint8_t vn, bool isDouble) {
@@ -557,6 +583,8 @@ void A64Emitter::translateInsn(const A32Insn& insn, const Elf32Image& image, A64
         case A32Op::Mul: emitMul32(rd, rn, rm); break;
         case A32Op::Mla: emitMadd32(rd, rn, rm, ra); break;
         case A32Op::Mls: emitMsub32(rd, rn, rm, ra); break;
+        case A32Op::Umull: emitUmull32(rd, ra, rn, rm, false); break;
+        case A32Op::Smull: emitUmull32(rd, ra, rn, rm, true); break;
         case A32Op::Udiv: emitUdiv32(rd, rn, rm); break;
         case A32Op::Sdiv: emitSdiv32(rd, rn, rm); break;
         case A32Op::Clz: emitClz32(rd, rm); break;
@@ -666,9 +694,23 @@ void A64Emitter::translateInsn(const A32Insn& insn, const Elf32Image& image, A64
             if (insn.rn == 13 && (insn.regList & (1u << 15))) {
                 emitLdpPost64(29, kHostLr, kHostSp, 16);
                 emitRet(kHostLr);
+            } else if (insn.rn == 13 && (insn.regList & (1u << 14))) {
+                // Balanced host frame unwind for PUSH {..., lr} -> POP {..., lr}; BX lr
+                emitLdpPost64(29, kHostLr, kHostSp, 16);
             }
             break;
         }
+        case A32Op::Ldrex:
+            emitComputeGuestAddr(insn.rn, false, 0, 0, true, 0, true);
+            emitLdaxr32(rd, kScratch0);
+            break;
+        case A32Op::Strex:
+            emitComputeGuestAddr(insn.rn, false, 0, 0, true, 0, true);
+            emitStlxr32(rd, rm, kScratch0);
+            break;
+        case A32Op::Dmb:
+            emitDmbIsh();
+            break;
 
         // VFP / NEON
         case A32Op::Vmov: emitFmovReg(insn.vd, insn.vm, insn.isDouble); break;
@@ -679,6 +721,7 @@ void A64Emitter::translateInsn(const A32Insn& insn, const Elf32Image& image, A64
         case A32Op::VmulF32: emitFmul(insn.vd, insn.vn, insn.vm, false); break;
         case A32Op::VdivF32: emitFdiv(insn.vd, insn.vn, insn.vm, false); break;
         case A32Op::VmlaF32: emitFmadd32(insn.vd, insn.vn, insn.vm, insn.vd); break;
+        case A32Op::VmlsF32: emitFmsub32(insn.vd, insn.vn, insn.vm, insn.vd); break;
         case A32Op::VabsF32: emitFabs(insn.vd, insn.vm, false); break;
         case A32Op::VnegF32: emitFneg(insn.vd, insn.vm, false); break;
         case A32Op::VsqrtF32: emitFsqrt(insn.vd, insn.vm, false); break;
@@ -813,7 +856,47 @@ void A64Emitter::translateInsn(const A32Insn& insn, const Elf32Image& image, A64
             emitGotCall(kGotSyscall);
             break;
         case A32Op::Tbb:
-        case A32Op::Tbh:
+        case A32Op::Tbh: {
+            // Thumb-2 jump table: targetGuest = (pc + 4) + 2 * table[rm]
+            uint32_t pcPlus4 = insn.pc + 4u;
+            if (insn.rn == 15) {
+                emitMovImm32(kScratch0, pcPlus4);
+            } else {
+                emitMovReg32(kScratch0, rn);
+            }
+            if (insn.op == A32Op::Tbh) {
+                emitLslImm32(kScratch1, rm, 1);
+                emitAddReg32(kScratch0, kScratch0, kScratch1, false);
+            } else {
+                emitAddReg32(kScratch0, kScratch0, rm, false);
+            }
+            // X16 = X28 + UXTW(W16)
+            emitU32(0x8B204000u | (static_cast<uint32_t>(kScratch0) << 16) | (static_cast<uint32_t>(kArenaReg) << 5) | kScratch0);
+            if (insn.op == A32Op::Tbh) emitLdrhU32Off(kScratch0, kScratch0, 0);
+            else emitLdrbU32Off(kScratch0, kScratch0, 0);
+            emitLslImm32(kScratch0, kScratch0, 1);
+            emitMovImm32(kScratch1, pcPlus4);
+            emitAddReg32(kScratch0, kScratch0, kScratch1, false);
+
+            // Preserve caller-saved guest regs X0..X7 + X29/X30 across emux_shim_lookup_target(W0)
+            emitStpPre64(0, 1, kHostSp, -16);
+            emitStpPre64(2, 3, kHostSp, -16);
+            emitStpPre64(4, 5, kHostSp, -16);
+            emitStpPre64(6, 7, kHostSp, -16);
+            emitStpPre64(29, kHostLr, kHostSp, -16);
+            emitMovReg32(0, kScratch0);
+            emitGotCall(kGotLookupTarget);
+            emitMovReg64(kScratch0, 0);
+            emitLdpPost64(29, kHostLr, kHostSp, 16);
+            emitLdpPost64(6, 7, kHostSp, 16);
+            emitLdpPost64(4, 5, kHostSp, 16);
+            emitLdpPost64(2, 3, kHostSp, 16);
+            emitLdpPost64(0, 1, kHostSp, 16);
+            // CBZ X16, +2 (skip BR X16 if unresolved)
+            emitU32(0xB4000040u | kScratch0);
+            emitBr(kScratch0);
+            break;
+        }
         default:
             emitNop();
             if (insn.op == A32Op::Unknown) translated = false;

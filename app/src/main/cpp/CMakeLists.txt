@@ -12,6 +12,7 @@ add_library(
     emux_shim
     SHARED
     shim/emux_shim.cpp
+    recompiler/elf32_parser.cpp
     recompiler/arm32_decoder.cpp
     recompiler/a64_emitter.cpp
 )

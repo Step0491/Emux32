@@ -64,6 +64,9 @@ enum class A32Op {
     Strd,
     Ldm,   // Also POP
     Stm,   // Also PUSH
+    Ldrex,
+    Strex,
+    Dmb,
     // Branches & Hints
     B,
     Bl,

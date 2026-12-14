@@ -146,7 +146,8 @@ bool Elf64Writer::writeSharedLibrary(
         "emux_shim_call_import",
         "emux_shim_dispatch_indirect",
         "emux_shim_syscall",
-        "emux_shim_marshal_export_args"
+        "emux_shim_marshal_export_args",
+        "emux_shim_lookup_target"
     };
     for (const char* sn : shimNames) {
         symNames.emplace_back(sn);

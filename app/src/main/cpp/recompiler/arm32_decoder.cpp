@@ -407,6 +407,28 @@ A32Insn Arm32Decoder::decodeArm(uint32_t pc, uint32_t word) {
         return insn;
     }
 
+    // DMB / DSB / ISB memory barriers (0xF57FF040..0xF57FF06F)
+    if ((word & 0xFFFFFF00u) == 0xF57FF000u) {
+        insn.op = A32Op::Dmb;
+        insn.cond = 14;
+        return insn;
+    }
+
+    // LDREX Rt, [Rn] (0x01900F9F) & STREX Rd, Rt, [Rn] (0x01800FF0)
+    if ((word & 0x0FF00FFFu) == 0x01900F9Fu) {
+        insn.op = A32Op::Ldrex;
+        insn.rn = static_cast<uint8_t>((word >> 16) & 0xFu);
+        insn.rd = static_cast<uint8_t>((word >> 12) & 0xFu);
+        return insn;
+    }
+    if ((word & 0x0FF00FF0u) == 0x01800F90u) {
+        insn.op = A32Op::Strex;
+        insn.rn = static_cast<uint8_t>((word >> 16) & 0xFu);
+        insn.rd = static_cast<uint8_t>((word >> 12) & 0xFu); // status result
+        insn.rm = static_cast<uint8_t>(word & 0xFu);         // Rt value to store
+        return insn;
+    }
+
     // UMULL / SMULL
     if ((word & 0x0FA000F0u) == 0x00800090u) {
         insn.op = ((word >> 22) & 1u) ? A32Op::Smull : A32Op::Umull;
