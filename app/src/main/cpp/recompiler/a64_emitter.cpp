@@ -325,22 +325,25 @@ void A64Emitter::emitComputeGuestAddr(
     bool preIndex
 ) {
     uint8_t rn = mapReg(guestRn);
-    emitU32(0x8B204000u | ((rn & 31u) << 16) | (kArenaReg << 5) | kScratch0);
-
     if (regOffset) {
         uint8_t rm = mapReg(guestRm);
-        uint32_t s = shiftAmt & 7u;
-        uint32_t op = addOffset ? 0x8B204000u : 0xCB204000u;
-        emitU32(op | ((rm & 31u) << 16) | (s << 10) | (kScratch0 << 5) | kScratch0);
+        uint32_t s = shiftAmt & 31u;
+        // Compute 32-bit guest address in W16 first so negative/wrapping offsets stay 32-bit.
+        uint32_t op = addOffset ? 0x0B000000u : 0x4B000000u; // ADD/SUB W16, Wn, Wm, LSL #s
+        emitU32(op | ((rm & 31u) << 16) | (s << 10) | ((rn & 31u) << 5) | kScratch0);
+        emitU32(0x8B204000u | (kScratch0 << 16) | (kArenaReg << 5) | kScratch0);
     } else if (preIndex && imm != 0) {
         if (imm <= 0xFFFu) {
-            uint32_t op = addOffset ? 0x91000000u : 0xD1000000u;
-            emitU32(op | ((imm & 0xFFFu) << 10) | (kScratch0 << 5) | kScratch0);
+            uint32_t op = addOffset ? 0x11000000u : 0x51000000u; // ADD/SUB W16, Wn, #imm12
+            emitU32(op | ((imm & 0xFFFu) << 10) | ((rn & 31u) << 5) | kScratch0);
         } else {
             emitMovImm32(kScratch1, imm);
-            uint32_t op = addOffset ? 0x8B204000u : 0xCB204000u;
-            emitU32(op | (kScratch1 << 16) | (kScratch0 << 5) | kScratch0);
+            uint32_t op = addOffset ? 0x0B000000u : 0x4B000000u; // ADD/SUB W16, Wn, W17
+            emitU32(op | (kScratch1 << 16) | ((rn & 31u) << 5) | kScratch0);
         }
+        emitU32(0x8B204000u | (kScratch0 << 16) | (kArenaReg << 5) | kScratch0);
+    } else {
+        emitU32(0x8B204000u | ((rn & 31u) << 16) | (kArenaReg << 5) | kScratch0);
     }
 }
 
