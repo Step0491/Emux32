@@ -21,6 +21,7 @@ enum class A32Op {
     Rsb,
     And,
     Orr,
+    Orn,
     Eor,
     Bic,
     Cmp,

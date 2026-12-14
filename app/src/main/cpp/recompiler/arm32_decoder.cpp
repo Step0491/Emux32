@@ -327,7 +327,7 @@ A32Insn Arm32Decoder::decodeArm(uint32_t pc, uint32_t word) {
         insn.regList = static_cast<uint16_t>(word & 0xFFFFu);
         insn.preIndex = ((word >> 24) & 1u) != 0;
         insn.addOffset = ((word >> 23) & 1u) != 0;
-        insn.writeBack = ((word >> 21) & 1u) != 0;
+        insn.writeBack = !insn.preIndex || (((word >> 21) & 1u) != 0);
         return insn;
     }
 
@@ -379,7 +379,7 @@ A32Insn Arm32Decoder::decodeArm(uint32_t pc, uint32_t word) {
         insn.rd = static_cast<uint8_t>((word >> 12) & 0xFu);
         insn.preIndex = ((word >> 24) & 1u) != 0;
         insn.addOffset = ((word >> 23) & 1u) != 0;
-        insn.writeBack = ((word >> 21) & 1u) != 0;
+        insn.writeBack = !insn.preIndex || (((word >> 21) & 1u) != 0);
         if (op1 == 2) {
             insn.hasImm = true;
             insn.imm = word & 0xFFFu;
@@ -475,7 +475,7 @@ A32Insn Arm32Decoder::decodeArm(uint32_t pc, uint32_t word) {
         insn.rt2 = static_cast<uint8_t>(insn.rd + 1u);
         insn.preIndex = ((word >> 24) & 1u) != 0;
         insn.addOffset = ((word >> 23) & 1u) != 0;
-        insn.writeBack = ((word >> 21) & 1u) != 0;
+        insn.writeBack = !insn.preIndex || (((word >> 21) & 1u) != 0);
         if ((word >> 22) & 1u) {
             insn.hasImm = true;
             insn.imm = ((word >> 4) & 0xF0u) | (word & 0xFu);
@@ -618,6 +618,20 @@ A32Insn Arm32Decoder::decodeThumb(uint32_t pc, const uint8_t* ptr, size_t maxByt
             return insn;
         }
 
+        // Thumb-2 ADDW / SUBW / ADR.W (12-bit immediate)
+        if (((hw1 & 0xFBF0u) == 0xF200u || (hw1 & 0xFBF0u) == 0xF2A0u) && (hw2 & 0x8000u) == 0) {
+            bool isSub = (hw1 & 0x00A0u) == 0x00A0u;
+            insn.op = isSub ? A32Op::Sub : A32Op::Add;
+            insn.rn = static_cast<uint8_t>(hw1 & 0xFu);
+            insn.rd = static_cast<uint8_t>((hw2 >> 8) & 0xFu);
+            insn.hasImm = true;
+            uint32_t i = (hw1 >> 10) & 1u;
+            uint32_t imm3 = (hw2 >> 12) & 7u;
+            uint32_t imm8 = hw2 & 0xFFu;
+            insn.imm = (i << 11) | (imm3 << 8) | imm8;
+            return insn;
+        }
+
         // Thumb-2 UBFX / SBFX
         if ((hw1 & 0xFBF0u) == 0xF340u || (hw1 & 0xFBF0u) == 0xF3C0u) {
             insn.op = ((hw1 & 0x0080u) != 0) ? A32Op::Ubfx : A32Op::Sbfx;
@@ -628,14 +642,15 @@ A32Insn Arm32Decoder::decodeThumb(uint32_t pc, const uint8_t* ptr, size_t maxByt
             return insn;
         }
 
-        // Thumb-2 PUSH.W / POP.W / LDM.W / STM.W
-        if ((hw1 & 0xFE50u) == 0xE810u) {
+        // Thumb-2 PUSH.W / POP.W / LDM.W / STM.W (IA: bits[8:7]=01, DB: bits[8:7]=10)
+        if ((hw1 & 0xFE40u) == 0xE800u && (((hw1 >> 7) & 3u) == 1 || ((hw1 >> 7) & 3u) == 2)) {
             bool load = ((hw1 >> 4) & 1u) != 0;
+            bool isDb = ((hw1 >> 7) & 3u) == 2;
             insn.op = load ? A32Op::Ldm : A32Op::Stm;
             insn.rn = static_cast<uint8_t>(hw1 & 0xFu);
             insn.writeBack = ((hw1 >> 5) & 1u) != 0;
-            insn.preIndex = ((hw1 >> 8) & 1u) != 0;
-            insn.addOffset = !insn.preIndex;
+            insn.preIndex = isDb;
+            insn.addOffset = !isDb;
             insn.regList = hw2;
             return insn;
         }
@@ -670,7 +685,7 @@ A32Insn Arm32Decoder::decodeThumb(uint32_t pc, const uint8_t* ptr, size_t maxByt
                 case 0: insn.op = (insn.rd == 15 && insn.setFlags) ? A32Op::Tst : A32Op::And; break;
                 case 1: insn.op = A32Op::Bic; break;
                 case 2: insn.op = (insn.rn == 15) ? A32Op::Mov : A32Op::Orr; break;
-                case 3: insn.op = (insn.rn == 15) ? A32Op::Mvn : A32Op::Orr; break;
+                case 3: insn.op = (insn.rn == 15) ? A32Op::Mvn : A32Op::Orn; break;
                 case 4: insn.op = (insn.rd == 15 && insn.setFlags) ? A32Op::Teq : A32Op::Eor; break;
                 case 8: insn.op = (insn.rd == 15 && insn.setFlags) ? A32Op::Cmn : A32Op::Add; break;
                 case 10: insn.op = A32Op::Adc; break;
@@ -695,7 +710,7 @@ A32Insn Arm32Decoder::decodeThumb(uint32_t pc, const uint8_t* ptr, size_t maxByt
                 case 0: insn.op = (insn.rd == 15 && insn.setFlags) ? A32Op::Tst : A32Op::And; break;
                 case 1: insn.op = A32Op::Bic; break;
                 case 2: insn.op = (insn.rn == 15) ? A32Op::Mov : A32Op::Orr; break;
-                case 3: insn.op = (insn.rn == 15) ? A32Op::Mvn : A32Op::Orr; break;
+                case 3: insn.op = (insn.rn == 15) ? A32Op::Mvn : A32Op::Orn; break;
                 case 4: insn.op = (insn.rd == 15 && insn.setFlags) ? A32Op::Teq : A32Op::Eor; break;
                 case 8: insn.op = (insn.rd == 15 && insn.setFlags) ? A32Op::Cmn : A32Op::Add; break;
                 case 10: insn.op = A32Op::Adc; break;
@@ -754,7 +769,11 @@ A32Insn Arm32Decoder::decodeThumb(uint32_t pc, const uint8_t* ptr, size_t maxByt
             else if (sizeBits == 1) insn.op = load ? (isSigned ? A32Op::Ldrsh : A32Op::Ldrh) : A32Op::Strh;
             else insn.op = load ? A32Op::Ldr : A32Op::Str;
 
-            if ((hw1 >> 7) & 1u) {
+            if (insn.rn == 15) {
+                insn.hasImm = true;
+                insn.imm = hw2 & 0xFFFu;
+                insn.addOffset = ((hw1 >> 7) & 1u) != 0;
+            } else if ((hw1 >> 7) & 1u) {
                 insn.hasImm = true;
                 insn.imm = hw2 & 0xFFFu;
             } else if ((hw2 & 0x0FC0u) == 0x0000u) {
@@ -1029,7 +1048,8 @@ std::vector<A32Insn> Arm32Decoder::decodeRange(const uint8_t* data, uint32_t sta
     uint32_t cursor = startVaddr;
 
     // Track active Thumb-2 IT block condition state
-    uint8_t itRemaining = 0;
+    uint8_t itTotal = 0;
+    uint8_t itIndex = 0;
     uint8_t itBaseCond = 14;
     uint8_t itMask = 0;
 
@@ -1041,23 +1061,21 @@ std::vector<A32Insn> Arm32Decoder::decodeRange(const uint8_t* data, uint32_t sta
             if (insn.op == A32Op::It) {
                 itBaseCond = insn.itFirstCond;
                 itMask = insn.itMask;
-                if (itMask & 1u) itRemaining = 4;
-                else if (itMask & 2u) itRemaining = 3;
-                else if (itMask & 4u) itRemaining = 2;
-                else if (itMask & 8u) itRemaining = 1;
-                else itRemaining = 0;
-                // First instruction in IT uses itBaseCond; subsequent ones use bit from itMask
+                if (itMask & 1u) itTotal = 4;
+                else if (itMask & 2u) itTotal = 3;
+                else if (itMask & 4u) itTotal = 2;
+                else if (itMask & 8u) itTotal = 1;
+                else itTotal = 0;
+                itIndex = 0;
                 insn.cond = 14;
-            } else if (itRemaining > 0) {
-                uint8_t bit = (itRemaining == 4) ? ((itMask >> 3) & 1u)
-                            : (itRemaining == 3) ? ((itMask >> 2) & 1u)
-                            : (itRemaining == 2) ? ((itMask >> 1) & 1u)
-                            : 0u;
-                // First instruction after IT gets itBaseCond; subsequent check bit vs itBaseCond[0]
-                if (itMask != 0) {
-                    insn.cond = (itBaseCond & 0xEu) | (bit ^ (itBaseCond & 1u));
+            } else if (itIndex < itTotal) {
+                if (itIndex == 0) {
+                    insn.cond = itBaseCond;
+                } else {
+                    uint8_t bit = static_cast<uint8_t>((itMask >> (4u - itIndex)) & 1u);
+                    insn.cond = static_cast<uint8_t>((itBaseCond & 0xEu) | bit);
                 }
-                itRemaining--;
+                itIndex++;
             }
             cursor += insn.size;
             out.push_back(insn);
