@@ -64,6 +64,7 @@ public:
     static constexpr uint32_t kGotMarshalExport    = 6;
     static constexpr uint32_t kGotLookupTarget     = 7;
     static constexpr uint32_t kGotCount            = 8;
+    static constexpr size_t   kTrampolineBytes     = 128;
 
     A64EmitResult emitFromElf32(const Elf32Image& image);
 

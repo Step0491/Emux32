@@ -16,7 +16,6 @@ constexpr uint8_t kHostSp   = 31; // SP
 constexpr uint8_t kHostLr   = 30; // X30
 
 constexpr size_t kInitStubBytes = 32u;
-constexpr size_t kTrampolineBytes = 104u; // 26 instructions
 } // namespace
 
 uint8_t A64Emitter::mapReg(uint8_t guestReg) {
@@ -81,49 +80,57 @@ void A64Emitter::emitModuleInitStub() {
 }
 
 void A64Emitter::emitExportTrampoline(size_t off, uint32_t targetTextOffset, uint32_t exportKind) {
-    // 26 instructions = 104 bytes:
-    // Preserves X19..X28, saves X0..X3, loads X28 & W19, marshals JNIEnv/JavaVM if needed, calls fn
-    patchU32(off + 0x00, 0xA9BA7BFDu); // STP X29, X30, [SP, #-96]!
+    // 32 instructions = 128 bytes:
+    // Preserves X19..X28, saves X0..X7, loads X28 & W19, pushes args 4..7 onto guest stack, marshals X0/X1, calls fn
+    patchU32(off + 0x00, 0xA9B87BFDu); // STP X29, X30, [SP, #-128]!
     patchU32(off + 0x04, 0xA90153F3u); // STP X19, X20, [SP, #16]
     patchU32(off + 0x08, 0xA90273FBu); // STP X27, X28, [SP, #32]
     patchU32(off + 0x0C, 0xA90307E0u); // STP X0, X1, [SP, #48]
     patchU32(off + 0x10, 0xA9040FE2u); // STP X2, X3, [SP, #64]
+    patchU32(off + 0x14, 0xA90517E4u); // STP X4, X5, [SP, #80]
+    patchU32(off + 0x18, 0xA9061FE6u); // STP X6, X7, [SP, #96]
 
-    patchSites_.push_back({static_cast<uint32_t>(off + 0x14), TextPatchKind::GotLoadX16, kGotGetArena});
-    patchU32(off + 0x14, 0xD503201Fu); // ADRP X16
-    patchU32(off + 0x18, 0xD503201Fu); // LDR X16
-    patchU32(off + 0x1C, 0xD63F0200u); // BLR X16
-    patchU32(off + 0x20, 0xAA0003FCu); // MOV X28, X0
+    patchSites_.push_back({static_cast<uint32_t>(off + 0x1C), TextPatchKind::GotLoadX16, kGotGetArena});
+    patchU32(off + 0x1C, 0xD503201Fu); // ADRP X16
+    patchU32(off + 0x20, 0xD503201Fu); // LDR X16
+    patchU32(off + 0x24, 0xD63F0200u); // BLR X16
+    patchU32(off + 0x28, 0xAA0003FCu); // MOV X28, X0
 
-    patchSites_.push_back({static_cast<uint32_t>(off + 0x24), TextPatchKind::GotLoadX16, kGotGetThreadSp});
-    patchU32(off + 0x24, 0xD503201Fu); // ADRP X16
-    patchU32(off + 0x28, 0xD503201Fu); // LDR X16
-    patchU32(off + 0x2C, 0xD63F0200u); // BLR X16
-    patchU32(off + 0x30, 0x2A0003F3u); // MOV W19, W0
+    patchSites_.push_back({static_cast<uint32_t>(off + 0x2C), TextPatchKind::GotLoadX16, kGotGetThreadSp});
+    patchU32(off + 0x2C, 0xD503201Fu); // ADRP X16
+    patchU32(off + 0x30, 0xD503201Fu); // LDR X16
+    patchU32(off + 0x34, 0xD63F0200u); // BLR X16
+    patchU32(off + 0x38, 0x51004013u); // SUB W19, W0, #16
 
-    // Marshal X0/X1 (JavaVM* for JNI_OnLoad, JNIEnv*+jobject for Java_*)
-    patchU32(off + 0x34, 0x52800000u | ((exportKind & 0xFFFFu) << 5)); // MOV W0, #exportKind
-    patchU32(off + 0x38, 0x9100C3E1u); // ADD X1, SP, #48
-    patchSites_.push_back({static_cast<uint32_t>(off + 0x3C), TextPatchKind::GotLoadX16, kGotMarshalExport});
-    patchU32(off + 0x3C, 0xD503201Fu); // ADRP X16
-    patchU32(off + 0x40, 0xD503201Fu); // LDR X16
-    patchU32(off + 0x44, 0xD63F0200u); // BLR X16
+    // Copy host args 4..7 (W4..W7) onto guest stack [W19 + 0..12]
+    patchU32(off + 0x3C, 0x8B334390u); // ADD X16, X28, W19, UXTW
+    patchU32(off + 0x40, 0xA94517E4u); // LDP X4, X5, [SP, #80]
+    patchU32(off + 0x44, 0x29001604u); // STP W4, W5, [X16, #0]
+    patchU32(off + 0x48, 0xA9461FE6u); // LDP X6, X7, [SP, #96]
+    patchU32(off + 0x4C, 0x29011E06u); // STP W6, W7, [X16, #8]
 
-    patchU32(off + 0x48, 0xA94307E0u); // LDP X0, X1, [SP, #48]
-    patchU32(off + 0x4C, 0xA9440FE2u); // LDP X2, X3, [SP, #64]
+    // Marshal X0/X1 (JavaVM* for JNI_OnLoad, JNIEnv*+jobject for Java_*, ANativeActivity* for NativeActivity)
+    patchU32(off + 0x50, 0x52800000u | ((exportKind & 0xFFFFu) << 5)); // MOV W0, #exportKind
+    patchU32(off + 0x54, 0x9100C3E1u); // ADD X1, SP, #48
+    patchSites_.push_back({static_cast<uint32_t>(off + 0x58), TextPatchKind::GotLoadX16, kGotMarshalExport});
+    patchU32(off + 0x58, 0xD503201Fu); // ADRP X16
+    patchU32(off + 0x5C, 0xD503201Fu); // LDR X16
+    patchU32(off + 0x60, 0xD63F0200u); // BLR X16
+
+    patchU32(off + 0x64, 0xA94307E0u); // LDP X0, X1, [SP, #48]
+    patchU32(off + 0x68, 0xA9440FE2u); // LDP X2, X3, [SP, #64]
 
     if (targetTextOffset != UINT32_MAX) {
-        int32_t blWords = static_cast<int32_t>(targetTextOffset - (off + 0x50)) / 4;
-        patchU32(off + 0x50, 0x94000000u | (static_cast<uint32_t>(blWords) & 0x03FFFFFFu));
+        int32_t blWords = static_cast<int32_t>(targetTextOffset - (off + 0x6C)) / 4;
+        patchU32(off + 0x6C, 0x94000000u | (static_cast<uint32_t>(blWords) & 0x03FFFFFFu));
     } else {
-        patchU32(off + 0x50, 0x52800000u); // MOV W0, #0
+        patchU32(off + 0x6C, 0x52800000u); // MOV W0, #0
     }
 
-    patchU32(off + 0x54, 0xA94273FBu); // LDP X27, X28, [SP, #32]
-    patchU32(off + 0x58, 0xA94153F3u); // LDP X19, X20, [SP, #16]
-    patchU32(off + 0x5C, 0xA8C67BFDu); // LDP X29, X30, [SP], #96
-    patchU32(off + 0x60, 0xD65F03C0u); // RET
-    patchU32(off + 0x64, 0xD503201Fu); // NOP pad
+    patchU32(off + 0x70, 0xA94273FBu); // LDP X27, X28, [SP, #32]
+    patchU32(off + 0x74, 0xA94153F3u); // LDP X19, X20, [SP, #16]
+    patchU32(off + 0x78, 0xA8C87BFDu); // LDP X29, X30, [SP], #128
+    patchU32(off + 0x7C, 0xD65F03C0u); // RET
 }
 
 void A64Emitter::emitNop() { emitU32(0xD503201Fu); }

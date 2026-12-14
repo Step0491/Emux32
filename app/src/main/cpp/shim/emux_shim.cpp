@@ -3,6 +3,8 @@
 #include "a64_emitter.h"
 #include "elf32_parser.h"
 
+#include <SLES/OpenSLES.h>
+#include <SLES/OpenSLES_Android.h>
 #include <android/asset_manager.h>
 #include <android/asset_manager_jni.h>
 #include <android/configuration.h>
@@ -80,6 +82,7 @@ constexpr uint32_t kGuestStackStride   = 0x00200000u;          // 2 MB per threa
 constexpr uint32_t kImportTokenBase    = 0x1E000000u;
 constexpr uint32_t kJniEnvTokenBase    = 0x1E400000u;
 constexpr uint32_t kJavaVmTokenBase    = 0x1E800000u;
+constexpr uint32_t kSlItfTokenBase     = 0x1E900000u;
 constexpr uint32_t kNdkHandleTokenBase = 0x1EC00000u;
 constexpr uint32_t kDlopenTokenBase    = 0x1F000000u;
 constexpr uint32_t kFileTokenBase      = 0x1F200000u;
@@ -2015,6 +2018,320 @@ void cbOnContentRectChanged(ANativeActivity* act, const ARect* rect) {
 void cbOnConfigurationChanged(ANativeActivity* act) { invokeActivityCb(act, 14); }
 void cbOnLowMemory(ANativeActivity* act) { invokeActivityCb(act, 15); }
 
+struct PendingImportSlot {
+    uint32_t guestSlotVaddr;
+    std::string symName;
+};
+std::vector<PendingImportSlot> g_allImportSlots;
+
+enum SlItfKind : uint32_t {
+    kSlObjItf = 0,
+    kSlEngineItf = 1,
+    kSlPlayItf = 2,
+    kSlBufQueueItf = 3,
+    kSlVolumeItf = 4,
+    kSlKindCount = 5
+};
+
+std::mutex g_slMutex;
+uint32_t g_slVtableAddrs[kSlKindCount]{};
+std::unordered_map<uint32_t, void*> g_slGuestToHost;
+std::unordered_map<void*, uint32_t> g_slHostToGuest;
+std::unordered_map<uint32_t, SLInterfaceID> g_slIidGuestToHost;
+
+struct SlCallbackEntry {
+    uint32_t itf32{0};
+    uint32_t cb32{0};
+    uint32_t ctx32{0};
+};
+std::unordered_map<void*, SlCallbackEntry> g_slCallbacks;
+
+void ensureSlVtablesLocked() {
+    if (!g_guestArenaBase || g_slVtableAddrs[0] != 0) return;
+    static constexpr uint32_t kSlots[kSlKindCount] = {10, 12, 12, 4, 12};
+    for (uint32_t k = 0; k < kSlKindCount; ++k) {
+        g_slVtableAddrs[k] = g_nextJniStructOff;
+        g_nextJniStructOff += kSlots[k] * 4u;
+        for (uint32_t i = 0; i < kSlots[k]; ++i) {
+            uint32_t tok = kSlItfTokenBase + k * 0x10000u + i * 4u;
+            std::memcpy(g_guestArenaBase + g_slVtableAddrs[k] + i * 4u, &tok, 4);
+        }
+    }
+}
+
+uint32_t wrapSlItf(void* hostItf, uint32_t kind) {
+    if (!hostItf || kind >= kSlKindCount) return 0;
+    if (!g_guestArenaBase) emux_shim_get_arena();
+    std::lock_guard<std::mutex> jlock(g_jniMutex);
+    std::lock_guard<std::mutex> lock(g_slMutex);
+    ensureSlVtablesLocked();
+    auto it = g_slHostToGuest.find(hostItf);
+    if (it != g_slHostToGuest.end()) return it->second;
+    uint32_t addr = g_nextJniStructOff;
+    g_nextJniStructOff += 4u;
+    std::memcpy(g_guestArenaBase + addr, &g_slVtableAddrs[kind], 4);
+    g_slHostToGuest[hostItf] = addr;
+    g_slGuestToHost[addr] = hostItf;
+    return addr;
+}
+
+template <typename T>
+T unwrapSlItf(uint64_t val) {
+    uint32_t addr = static_cast<uint32_t>(val & 0xFFFFFFFFULL);
+    if (addr == 0) return nullptr;
+    std::lock_guard<std::mutex> lock(g_slMutex);
+    auto it = g_slGuestToHost.find(addr);
+    if (it != g_slGuestToHost.end()) return reinterpret_cast<T>(it->second);
+    return nullptr;
+}
+
+SLInterfaceID unwrapSlIid(uint32_t iid32) {
+    if (!isGuestPtr(iid32) || !g_guestArenaBase) return nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_slMutex);
+        auto it = g_slIidGuestToHost.find(iid32);
+        if (it != g_slIidGuestToHost.end()) return it->second;
+    }
+    // Fallback: match by 16-byte GUID value
+    static const SLInterfaceID kKnownIids[] = {
+        SL_IID_OBJECT, SL_IID_ENGINE, SL_IID_PLAY, SL_IID_VOLUME,
+        SL_IID_OUTPUTMIX, SL_IID_BUFFERQUEUE, SL_IID_ANDROIDSIMPLEBUFFERQUEUE,
+        SL_IID_ANDROIDCONFIGURATION, SL_IID_SEEK, SL_IID_MUTESOLO
+    };
+    for (SLInterfaceID id : kKnownIids) {
+        if (id && std::memcmp(g_guestArenaBase + iid32, id, sizeof(SLInterfaceID_)) == 0) {
+            return id;
+        }
+    }
+    return nullptr;
+}
+
+void SLAPIENTRY slBqHostCallback(SLAndroidSimpleBufferQueueItf caller, void* /*pContext*/) {
+    SlCallbackEntry entry{};
+    {
+        std::lock_guard<std::mutex> lock(g_slMutex);
+        auto it = g_slCallbacks.find(reinterpret_cast<void*>(caller));
+        if (it == g_slCallbacks.end()) return;
+        entry = it->second;
+    }
+    void* target = emux_shim_lookup_target(entry.cb32);
+    if (!target) return;
+    uint32_t sp = emux_shim_get_thread_sp();
+    invokeGuestWithState(target, entry.itf32, entry.ctx32, 0, 0, sp);
+}
+
+void SLAPIENTRY slPlayHostCallback(SLPlayItf caller, void* /*pContext*/, SLuint32 event) {
+    SlCallbackEntry entry{};
+    {
+        std::lock_guard<std::mutex> lock(g_slMutex);
+        auto it = g_slCallbacks.find(reinterpret_cast<void*>(caller));
+        if (it == g_slCallbacks.end()) return;
+        entry = it->second;
+    }
+    void* target = emux_shim_lookup_target(entry.cb32);
+    if (!target) return;
+    uint32_t sp = emux_shim_get_thread_sp();
+    invokeGuestWithState(target, entry.itf32, entry.ctx32, event, 0, sp);
+}
+
+void SLAPIENTRY slObjHostCallback(SLObjectItf caller, const void* /*pContext*/, SLuint32 event, SLresult result, SLuint32 param, void* pInterface) {
+    SlCallbackEntry entry{};
+    {
+        std::lock_guard<std::mutex> lock(g_slMutex);
+        auto it = g_slCallbacks.find(reinterpret_cast<void*>(caller));
+        if (it == g_slCallbacks.end()) return;
+        entry = it->second;
+    }
+    void* target = emux_shim_lookup_target(entry.cb32);
+    if (!target) return;
+    uint32_t sp = emux_shim_get_thread_sp();
+    uint32_t stackWords[2] = {param, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(pInterface) & 0xFFFFFFFFULL)};
+    if (g_guestArenaBase && sp >= kGuestHeapEnd + 32u) {
+        sp -= 16u;
+        std::memcpy(g_guestArenaBase + sp, stackWords, 8);
+    }
+    invokeGuestWithState(target, entry.itf32, entry.ctx32, event, result, sp);
+}
+
+EmuxRet2 dispatchOpenSlCall(uint32_t kind, uint32_t slot, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint32_t guestSp) {
+    auto readIids = [&](uint32_t numIfs, uint32_t ids32, std::vector<SLInterfaceID>& outIids) {
+        outIids.resize(numIfs, nullptr);
+        if (numIfs > 0 && isGuestPtr(ids32) && g_guestArenaBase) {
+            for (uint32_t i = 0; i < numIfs; ++i) {
+                uint32_t idPtr = 0;
+                std::memcpy(&idPtr, g_guestArenaBase + ids32 + i * 4u, 4);
+                outIids[i] = unwrapSlIid(idPtr);
+            }
+        }
+    };
+
+    if (kind == kSlObjItf) {
+        SLObjectItf obj = unwrapSlItf<SLObjectItf>(a0);
+        if (!obj || !(*obj)) return ret1(SL_RESULT_PARAMETER_INVALID);
+        switch (slot) {
+            case 0: return ret1((*obj)->Realize(obj, static_cast<SLboolean>(a1)));
+            case 1: return ret1((*obj)->Resume(obj, static_cast<SLboolean>(a1)));
+            case 2: return ret1((*obj)->GetState(obj, reinterpret_cast<SLuint32*>(guestToHost(a1))));
+            case 3: { // GetInterface(self, iid, pInterface32*)
+                SLInterfaceID iid = unwrapSlIid(static_cast<uint32_t>(a1));
+                void* hostItf = nullptr;
+                SLresult r = (*obj)->GetInterface(obj, iid, &hostItf);
+                if (r == SL_RESULT_SUCCESS && hostItf && isGuestPtr(a2) && g_guestArenaBase) {
+                    uint32_t outKind = kSlObjItf;
+                    if (iid == SL_IID_ENGINE) outKind = kSlEngineItf;
+                    else if (iid == SL_IID_PLAY) outKind = kSlPlayItf;
+                    else if (iid == SL_IID_ANDROIDSIMPLEBUFFERQUEUE || iid == SL_IID_BUFFERQUEUE) outKind = kSlBufQueueItf;
+                    else if (iid == SL_IID_VOLUME) outKind = kSlVolumeItf;
+                    uint32_t tok = wrapSlItf(hostItf, outKind);
+                    std::memcpy(g_guestArenaBase + static_cast<uint32_t>(a2), &tok, 4);
+                }
+                return ret1(r);
+            }
+            case 4: { // RegisterCallback(self, cb32, ctx32)
+                uint32_t cb32 = static_cast<uint32_t>(a1);
+                {
+                    std::lock_guard<std::mutex> lock(g_slMutex);
+                    g_slCallbacks[reinterpret_cast<void*>(obj)] = SlCallbackEntry{static_cast<uint32_t>(a0), cb32, static_cast<uint32_t>(a2)};
+                }
+                return ret1((*obj)->RegisterCallback(obj, cb32 ? slObjHostCallback : nullptr, nullptr));
+            }
+            case 5: (*obj)->AbortAsyncOperation(obj); return ret1(0);
+            case 6: (*obj)->Destroy(obj); return ret1(0);
+            case 7: return ret1((*obj)->SetPriority(obj, static_cast<SLint32>(a1), static_cast<SLboolean>(a2)));
+            case 8: return ret1((*obj)->GetPriority(obj, reinterpret_cast<SLint32*>(guestToHost(a1)), reinterpret_cast<SLboolean*>(guestToHost(a2))));
+            case 9: return ret1((*obj)->SetLossOfControlInterfaces(obj, static_cast<SLboolean>(a1)));
+            default: return ret1(SL_RESULT_FEATURE_UNSUPPORTED);
+        }
+    }
+
+    if (kind == kSlEngineItf) {
+        SLEngineItf eng = unwrapSlItf<SLEngineItf>(a0);
+        if (!eng || !(*eng)) return ret1(SL_RESULT_PARAMETER_INVALID);
+        switch (slot) {
+            case 2: { // CreateAudioPlayer(self, pPlayer32, pAudioSrc32, pAudioSink32, numIfs, pIfIds32, pIfReq32)
+                uint32_t numIfs = static_cast<uint32_t>(readGuestArg(4, a0, a1, a2, a3, guestSp));
+                uint32_t ids32 = static_cast<uint32_t>(readGuestArg(5, a0, a1, a2, a3, guestSp));
+                uint32_t req32 = static_cast<uint32_t>(readGuestArg(6, a0, a1, a2, a3, guestSp));
+
+                struct DataPair32 { uint32_t pLocator; uint32_t pFormat; };
+                SLDataSource src{};
+                SLDataSink sink{};
+                SLDataLocator_OutputMix outMixLoc{};
+
+                if (isGuestPtr(a2) && g_guestArenaBase) {
+                    DataPair32 s32{};
+                    std::memcpy(&s32, g_guestArenaBase + static_cast<uint32_t>(a2), 8);
+                    src.pLocator = guestToHost(s32.pLocator);
+                    src.pFormat = guestToHost(s32.pFormat);
+                }
+                if (isGuestPtr(a3) && g_guestArenaBase) {
+                    DataPair32 k32{};
+                    std::memcpy(&k32, g_guestArenaBase + static_cast<uint32_t>(a3), 8);
+                    if (isGuestPtr(k32.pLocator)) {
+                        struct { SLuint32 type; uint32_t outMix32; } loc32{};
+                        std::memcpy(&loc32, g_guestArenaBase + k32.pLocator, 8);
+                        if (loc32.type == SL_DATALOCATOR_OUTPUTMIX) {
+                            outMixLoc.locatorType = SL_DATALOCATOR_OUTPUTMIX;
+                            outMixLoc.outputMix = unwrapSlItf<SLObjectItf>(loc32.outMix32);
+                            sink.pLocator = &outMixLoc;
+                        } else {
+                            sink.pLocator = guestToHost(k32.pLocator);
+                        }
+                    }
+                    sink.pFormat = guestToHost(k32.pFormat);
+                }
+                std::vector<SLInterfaceID> iids;
+                readIids(numIfs, ids32, iids);
+                SLObjectItf player = nullptr;
+                SLresult r = (*eng)->CreateAudioPlayer(
+                    eng, &player, &src, &sink, numIfs,
+                    numIfs ? iids.data() : nullptr,
+                    reinterpret_cast<const SLboolean*>(guestToHost(req32))
+                );
+                if (r == SL_RESULT_SUCCESS && player && isGuestPtr(a1) && g_guestArenaBase) {
+                    uint32_t tok = wrapSlItf(player, kSlObjItf);
+                    std::memcpy(g_guestArenaBase + static_cast<uint32_t>(a1), &tok, 4);
+                }
+                return ret1(r);
+            }
+            case 7: { // CreateOutputMix(self, pMix32, numIfs, pIfIds32, pIfReq32)
+                uint32_t numIfs = static_cast<uint32_t>(a2);
+                uint32_t req32 = static_cast<uint32_t>(readGuestArg(4, a0, a1, a2, a3, guestSp));
+                std::vector<SLInterfaceID> iids;
+                readIids(numIfs, static_cast<uint32_t>(a3), iids);
+                SLObjectItf mix = nullptr;
+                SLresult r = (*eng)->CreateOutputMix(
+                    eng, &mix, numIfs,
+                    numIfs ? iids.data() : nullptr,
+                    reinterpret_cast<const SLboolean*>(guestToHost(req32))
+                );
+                if (r == SL_RESULT_SUCCESS && mix && isGuestPtr(a1) && g_guestArenaBase) {
+                    uint32_t tok = wrapSlItf(mix, kSlObjItf);
+                    std::memcpy(g_guestArenaBase + static_cast<uint32_t>(a1), &tok, 4);
+                }
+                return ret1(r);
+            }
+            default: return ret1(SL_RESULT_FEATURE_UNSUPPORTED);
+        }
+    }
+
+    if (kind == kSlPlayItf) {
+        SLPlayItf play = unwrapSlItf<SLPlayItf>(a0);
+        if (!play || !(*play)) return ret1(SL_RESULT_PARAMETER_INVALID);
+        switch (slot) {
+            case 0: return ret1((*play)->SetPlayState(play, static_cast<SLuint32>(a1)));
+            case 1: return ret1((*play)->GetPlayState(play, reinterpret_cast<SLuint32*>(guestToHost(a1))));
+            case 2: return ret1((*play)->GetDuration(play, reinterpret_cast<SLmillisecond*>(guestToHost(a1))));
+            case 3: return ret1((*play)->GetPosition(play, reinterpret_cast<SLmillisecond*>(guestToHost(a1))));
+            case 4: {
+                uint32_t cb32 = static_cast<uint32_t>(a1);
+                {
+                    std::lock_guard<std::mutex> lock(g_slMutex);
+                    g_slCallbacks[reinterpret_cast<void*>(play)] = SlCallbackEntry{static_cast<uint32_t>(a0), cb32, static_cast<uint32_t>(a2)};
+                }
+                return ret1((*play)->RegisterCallback(play, cb32 ? slPlayHostCallback : nullptr, nullptr));
+            }
+            case 5: return ret1((*play)->SetCallbackEventsMask(play, static_cast<SLuint32>(a1)));
+            case 6: return ret1((*play)->GetCallbackEventsMask(play, reinterpret_cast<SLuint32*>(guestToHost(a1))));
+            default: return ret1(SL_RESULT_FEATURE_UNSUPPORTED);
+        }
+    }
+
+    if (kind == kSlBufQueueItf) {
+        SLAndroidSimpleBufferQueueItf bq = unwrapSlItf<SLAndroidSimpleBufferQueueItf>(a0);
+        if (!bq || !(*bq)) return ret1(SL_RESULT_PARAMETER_INVALID);
+        switch (slot) {
+            case 0: return ret1((*bq)->Enqueue(bq, guestToHost(a1), static_cast<SLuint32>(a2)));
+            case 1: return ret1((*bq)->Clear(bq));
+            case 2: return ret1((*bq)->GetState(bq, reinterpret_cast<SLAndroidSimpleBufferQueueState*>(guestToHost(a1))));
+            case 3: {
+                uint32_t cb32 = static_cast<uint32_t>(a1);
+                {
+                    std::lock_guard<std::mutex> lock(g_slMutex);
+                    g_slCallbacks[reinterpret_cast<void*>(bq)] = SlCallbackEntry{static_cast<uint32_t>(a0), cb32, static_cast<uint32_t>(a2)};
+                }
+                return ret1((*bq)->RegisterCallback(bq, cb32 ? slBqHostCallback : nullptr, nullptr));
+            }
+            default: return ret1(SL_RESULT_FEATURE_UNSUPPORTED);
+        }
+    }
+
+    if (kind == kSlVolumeItf) {
+        SLVolumeItf vol = unwrapSlItf<SLVolumeItf>(a0);
+        if (!vol || !(*vol)) return ret1(SL_RESULT_PARAMETER_INVALID);
+        switch (slot) {
+            case 0: return ret1((*vol)->SetVolumeLevel(vol, static_cast<SLmillibel>(a1)));
+            case 1: return ret1((*vol)->GetVolumeLevel(vol, reinterpret_cast<SLmillibel*>(guestToHost(a1))));
+            case 2: return ret1((*vol)->GetMaxVolumeLevel(vol, reinterpret_cast<SLmillibel*>(guestToHost(a1))));
+            case 3: return ret1((*vol)->SetMute(vol, static_cast<SLboolean>(a1)));
+            case 4: return ret1((*vol)->GetMute(vol, reinterpret_cast<SLboolean*>(guestToHost(a1))));
+            default: return ret1(SL_RESULT_FEATURE_UNSUPPORTED);
+        }
+    }
+
+    return ret1(SL_RESULT_FEATURE_UNSUPPORTED);
+}
+
 } // namespace
 
 extern "C" {
@@ -2213,11 +2530,46 @@ void emux_shim_init_module(const emux::EmuxModuleDesc* desc) {
                 else if (symName == "stdout") val = g_bionicStdoutPtrAddr;
                 else if (symName == "stderr") val = g_bionicStderrPtrAddr;
                 else if (symName == "__page_size") val = g_bionicPageSizeAddr;
-                else val = internImportTokenLocked(symName);
+                else if (symName.rfind("SL_IID_", 0) == 0) {
+                    void* sym = dlsym(RTLD_DEFAULT, symName.c_str());
+                    if (sym) {
+                        SLInterfaceID realId = *reinterpret_cast<SLInterfaceID*>(sym);
+                        if (realId) {
+                            std::lock_guard<std::mutex> jlock(g_jniMutex);
+                            uint32_t iidStruct = g_nextJniStructOff;
+                            g_nextJniStructOff += 16u;
+                            uint32_t iidPtr = g_nextJniStructOff;
+                            g_nextJniStructOff += 16u;
+                            std::memcpy(arena + iidStruct, realId, sizeof(SLInterfaceID_));
+                            std::memcpy(arena + iidPtr, &iidStruct, 4);
+                            {
+                                std::lock_guard<std::mutex> slock(g_slMutex);
+                                g_slIidGuestToHost[iidStruct] = realId;
+                            }
+                            val = iidPtr;
+                        }
+                    }
+                    if (val == 0) val = internImportTokenLocked(symName);
+                } else {
+                    auto expIt = g_guestExports.find(symName);
+                    if (expIt != g_guestExports.end() && expIt->second != 0) {
+                        val = expIt->second;
+                    } else {
+                        val = internImportTokenLocked(symName);
+                    }
+                }
 
                 if (slots[i].guestSlotVaddr + 4 <= kGuestHeapStart) {
                     std::memcpy(arena + slots[i].guestSlotVaddr, &val, 4);
+                    g_allImportSlots.push_back(PendingImportSlot{slots[i].guestSlotVaddr, symName});
                 }
+            }
+        }
+        // Retroactively patch previously loaded modules' import slots now exported by this module
+        for (const auto& ps : g_allImportSlots) {
+            auto expIt = g_guestExports.find(ps.symName);
+            if (expIt != g_guestExports.end() && expIt->second != 0 && ps.guestSlotVaddr + 4 <= kGuestHeapStart) {
+                std::memcpy(arena + ps.guestSlotVaddr, &expIt->second, 4);
             }
         }
     }
@@ -3385,6 +3737,36 @@ EmuxRet2 emux_shim_call_import(
     if (std::strcmp(symName, "AKeyEvent_getAction") == 0) return ret1(static_cast<uint64_t>(AKeyEvent_getAction(unwrapNdkPtr<const AInputEvent*>(a0))));
     if (std::strcmp(symName, "AKeyEvent_getKeyCode") == 0) return ret1(static_cast<uint64_t>(AKeyEvent_getKeyCode(unwrapNdkPtr<const AInputEvent*>(a0))));
 
+    if (std::strcmp(symName, "slCreateEngine") == 0) {
+        uint32_t numOpts = static_cast<uint32_t>(a1);
+        uint32_t opts32 = static_cast<uint32_t>(a2);
+        uint32_t numIfs = static_cast<uint32_t>(a3);
+        uint32_t ids32 = static_cast<uint32_t>(readGuestArg(4, a0, a1, a2, a3, guestSp));
+        uint32_t req32 = static_cast<uint32_t>(readGuestArg(5, a0, a1, a2, a3, guestSp));
+        std::vector<SLInterfaceID> iids(numIfs, nullptr);
+        if (numIfs > 0 && isGuestPtr(ids32) && g_guestArenaBase) {
+            for (uint32_t i = 0; i < numIfs; ++i) {
+                uint32_t idPtr = 0;
+                std::memcpy(&idPtr, g_guestArenaBase + ids32 + i * 4u, 4);
+                iids[i] = unwrapSlIid(idPtr);
+            }
+        }
+        SLObjectItf eng = nullptr;
+        SLresult r = slCreateEngine(
+            &eng,
+            numOpts,
+            reinterpret_cast<const SLEngineOption*>(guestToHost(opts32)),
+            numIfs,
+            numIfs ? iids.data() : nullptr,
+            reinterpret_cast<const SLboolean*>(guestToHost(req32))
+        );
+        if (r == SL_RESULT_SUCCESS && eng && isGuestPtr(a0) && g_guestArenaBase) {
+            uint32_t tok = wrapSlItf(eng, kSlObjItf);
+            std::memcpy(g_guestArenaBase + static_cast<uint32_t>(a0), &tok, 4);
+        }
+        return ret1(r);
+    }
+
     // 6d. EGL pointer/config safe bridging (prevents 64-bit handle truncation & EGLConfig array size mismatch)
     if (std::strcmp(symName, "eglGetDisplay") == 0) {
         using Fn = void* (*)(void*);
@@ -3593,9 +3975,16 @@ EmuxRet2 emux_shim_dispatch_indirect(
         return dispatchJniEnvCall(slotIdx, a0, a1, a2, a3, guestSp);
     }
 
-    if (targetGuestAddr >= kJavaVmTokenBase && targetGuestAddr < kNdkHandleTokenBase) {
+    if (targetGuestAddr >= kJavaVmTokenBase && targetGuestAddr < kSlItfTokenBase) {
         uint32_t slotIdx = (targetGuestAddr - kJavaVmTokenBase) / 4u;
         return dispatchJavaVmCall(slotIdx, a0, a1, a2);
+    }
+
+    if (targetGuestAddr >= kSlItfTokenBase && targetGuestAddr < kNdkHandleTokenBase) {
+        uint32_t rel = targetGuestAddr - kSlItfTokenBase;
+        uint32_t kind = rel / 0x10000u;
+        uint32_t slot = (rel % 0x10000u) / 4u;
+        return dispatchOpenSlCall(kind, slot, a0, a1, a2, a3, guestSp);
     }
 
     void* target = emux_shim_lookup_target(targetGuestAddr);

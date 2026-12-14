@@ -99,10 +99,11 @@ bool Elf64Writer::writeSharedLibrary(
     };
     addStr("");
 
-    // DT_NEEDED
+    // DT_NEEDED (system libs + recompiled app .so dependencies so dlopen/System.loadLibrary loads them in order)
     std::vector<std::string> needed = {"libemux_shim.so", "libc.so", "libm.so", "libdl.so", "liblog.so"};
     for (const auto& lib : sourceImage.neededLibs) {
-        if (isAndroidSystemLib(lib) && std::find(needed.begin(), needed.end(), lib) == needed.end()) {
+        if ((isAndroidSystemLib(lib) || lib.rfind("lib", 0) == 0) &&
+            std::find(needed.begin(), needed.end(), lib) == needed.end()) {
             needed.push_back(lib);
         }
     }
@@ -307,7 +308,7 @@ bool Elf64Writer::writeSharedLibrary(
         s.st_other = STV_DEFAULT;
         s.st_shndx = 1;
         s.st_value = textOff + emitted.exports[i].a64Offset;
-        s.st_size = 104;
+        s.st_size = A64Emitter::kTrampolineBytes;
     }
     for (size_t k = 0; k < A64Emitter::kGotCount; ++k) {
         Elf64_Sym& s = syms[shimSymStartIdx + k];

@@ -28,6 +28,7 @@ target_link_libraries(
     ${log-lib}
     dl
     android
+    OpenSLES
 )
 
 # 2. Static AOT Recompiler Engine (ARM32/Thumb ELF32 -> AArch64 ELF64)
