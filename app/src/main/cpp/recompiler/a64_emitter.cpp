@@ -661,7 +661,8 @@ void A64Emitter::translateInsn(const A32Insn& insn, const Elf32Image& image, A64
         case A32Op::Strb:
         case A32Op::Strh: {
             if (insn.op == A32Op::Ldr && insn.rn == 15 && insn.hasImm) {
-                uint32_t poolAddr = (insn.isThumb ? ((insn.pc + 4) & ~3u) : (insn.pc + 8)) + insn.imm;
+                uint32_t base = insn.isThumb ? ((insn.pc + 4) & ~3u) : (insn.pc + 8);
+                uint32_t poolAddr = insn.addOffset ? (base + insn.imm) : (base - insn.imm);
                 uint32_t val = 0;
                 if (image.readU32(poolAddr, val)) emitMovImm32(rd, val);
                 else emitMovImm32(rd, poolAddr);
@@ -693,6 +694,10 @@ void A64Emitter::translateInsn(const A32Insn& insn, const Elf32Image& image, A64
             } else {
                 emitStrU32Off(rd, kScratch0, 0);
                 emitStrU32Off(rt2, kScratch0, 4);
+            }
+            if (insn.writeBack && insn.imm != 0 && insn.imm <= 0xFFFu) {
+                if (insn.addOffset) emitAddImm32(rn, rn, static_cast<uint16_t>(insn.imm));
+                else emitSubImm32(rn, rn, static_cast<uint16_t>(insn.imm));
             }
             break;
         }
