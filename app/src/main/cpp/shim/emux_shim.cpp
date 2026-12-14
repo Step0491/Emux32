@@ -396,10 +396,13 @@ inline bool isGuestPtr(uint64_t val) {
 
 inline void* guestToHost(uint64_t val) {
     if (!g_guestArenaBase) return nullptr;
-    uint32_t v32 = static_cast<uint32_t>(val & 0xFFFFFFFFULL);
-    if (v32 == 0) return nullptr;
-    if (v32 < kImportTokenBase) {
-        return g_guestArenaBase + v32;
+    if (val == 0) return nullptr;
+    if (val < kImportTokenBase) {
+        return g_guestArenaBase + val;
+    }
+    // Any 32-bit value in [kImportTokenBase .. 0xFFFFFFFF] is never a valid 64-bit host pointer
+    if (val <= 0xFFFFFFFFULL) {
+        return nullptr;
     }
     return reinterpret_cast<void*>(static_cast<uintptr_t>(val));
 }
