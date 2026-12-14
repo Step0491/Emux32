@@ -108,6 +108,7 @@ private:
     void emitRbit32(uint8_t rd, uint8_t rn);
     void emitUbfm32(uint8_t rd, uint8_t rn, uint8_t immr, uint8_t imms);
     void emitSbfm32(uint8_t rd, uint8_t rn, uint8_t immr, uint8_t imms);
+    void emitBfm32(uint8_t rd, uint8_t rn, uint8_t immr, uint8_t imms);
     void emitLslImm32(uint8_t rd, uint8_t rn, uint8_t shift);
     void emitLsrImm32(uint8_t rd, uint8_t rn, uint8_t shift);
     void emitAsrImm32(uint8_t rd, uint8_t rn, uint8_t shift);

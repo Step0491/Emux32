@@ -6,14 +6,17 @@
 #include <android/asset_manager.h>
 #include <android/asset_manager_jni.h>
 #include <android/configuration.h>
+#include <android/input.h>
 #include <android/log.h>
 #include <android/looper.h>
+#include <android/native_activity.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <jni.h>
+#include <locale.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/mman.h>
@@ -21,6 +24,7 @@
 #include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/utsname.h>
 #include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -107,6 +111,7 @@ struct JniNativeMethod32 {
 
 struct PthreadRecord {
     std::thread* thr{nullptr};
+    pthread_t hostThr{0};
 };
 
 struct RegisteredNativeMeta {
@@ -175,11 +180,33 @@ std::mutex g_pthreadMutex;
 std::unordered_map<uint32_t, std::recursive_mutex*> g_guestMutexes;
 std::unordered_map<uint32_t, std::condition_variable_any*> g_guestConds;
 std::unordered_map<uint32_t, GuestSemaphore*> g_guestSems;
+std::unordered_map<uint32_t, pthread_rwlock_t*> g_guestRwlocks;
 std::unordered_map<uint32_t, pthread_key_t> g_guestKeys;
 std::unordered_map<uint32_t, PthreadRecord> g_guestThreads;
 uint32_t g_nextPthreadId = 100;
 uint32_t g_nextKeyId = 1;
-thread_local uint32_t tls_guestTid = 1;
+thread_local uint32_t tls_guestTid = 0;
+
+uint32_t ensureCurrentGuestTid() {
+    if (tls_guestTid != 0) return tls_guestTid;
+    std::lock_guard<std::mutex> lock(g_pthreadMutex);
+    if (tls_guestTid == 0) {
+        uint32_t tid = g_nextPthreadId++;
+        tls_guestTid = tid;
+        g_guestThreads[tid] = PthreadRecord{nullptr, pthread_self()};
+    }
+    return tls_guestTid;
+}
+
+pthread_rwlock_t* getOrCreateGuestRwlock(uint32_t addr) {
+    std::lock_guard<std::mutex> lock(g_pthreadMutex);
+    auto it = g_guestRwlocks.find(addr);
+    if (it != g_guestRwlocks.end()) return it->second;
+    auto* rw = new pthread_rwlock_t;
+    pthread_rwlock_init(rw, nullptr);
+    g_guestRwlocks[addr] = rw;
+    return rw;
+}
 
 std::condition_variable_any* getOrCreateGuestCond(uint32_t addr) {
     std::lock_guard<std::mutex> lock(g_pthreadMutex);
@@ -1887,6 +1914,107 @@ int installGuestSigAction(int sig, uint32_t actGuestPtr, uint32_t oldActGuestPtr
     return 0;
 }
 
+struct Arm32NativeActivity {
+    uint32_t callbacks;
+    uint32_t vm;
+    uint32_t env;
+    uint32_t clazz;
+    uint32_t internalDataPath;
+    uint32_t externalDataPath;
+    int32_t  sdkVersion;
+    uint32_t instance;
+    uint32_t assetManager;
+    uint32_t obbPath;
+};
+
+struct NativeActivityBridge {
+    ANativeActivity* hostAct{nullptr};
+    uint32_t guestActAddr{0};
+    uint32_t guestCbAddr{0};
+};
+
+std::mutex g_nativeActMutex;
+std::unordered_map<ANativeActivity*, NativeActivityBridge> g_nativeActByHost;
+std::unordered_map<uint32_t, NativeActivityBridge> g_nativeActByGuest;
+
+uint32_t getGuestActivityCbSlot(const NativeActivityBridge& br, uint32_t slotIdx) {
+    if (!g_guestArenaBase || br.guestCbAddr == 0) return 0;
+    uint32_t fn32 = 0;
+    std::memcpy(&fn32, g_guestArenaBase + br.guestCbAddr + slotIdx * 4u, 4);
+    return fn32;
+}
+
+void syncNativeActivityInstance(NativeActivityBridge& br) {
+    if (!g_guestArenaBase || !br.hostAct || !br.guestActAddr) return;
+    uint32_t inst32 = 0;
+    std::memcpy(&inst32, g_guestArenaBase + br.guestActAddr + 28u, 4);
+    br.hostAct->instance = reinterpret_cast<void*>(static_cast<uintptr_t>(inst32));
+}
+
+void invokeActivityCb(ANativeActivity* act, uint32_t slotIdx, uint64_t a1 = 0, uint64_t a2 = 0) {
+    NativeActivityBridge br{};
+    {
+        std::lock_guard<std::mutex> lock(g_nativeActMutex);
+        auto it = g_nativeActByHost.find(act);
+        if (it == g_nativeActByHost.end()) return;
+        br = it->second;
+    }
+    uint32_t fn32 = getGuestActivityCbSlot(br, slotIdx);
+    if (!fn32) return;
+    void* target = emux_shim_lookup_target(fn32);
+    if (!target) return;
+    uint32_t sp = emux_shim_get_thread_sp();
+    invokeGuestWithState(target, br.guestActAddr, a1, a2, 0, sp);
+    syncNativeActivityInstance(br);
+}
+
+void cbOnStart(ANativeActivity* act) { invokeActivityCb(act, 0); }
+void cbOnResume(ANativeActivity* act) { invokeActivityCb(act, 1); }
+void* cbOnSaveInstanceState(ANativeActivity* act, size_t* outSize) {
+    if (outSize) *outSize = 0;
+    NativeActivityBridge br{};
+    {
+        std::lock_guard<std::mutex> lock(g_nativeActMutex);
+        auto it = g_nativeActByHost.find(act);
+        if (it == g_nativeActByHost.end()) return nullptr;
+        br = it->second;
+    }
+    uint32_t fn32 = getGuestActivityCbSlot(br, 2);
+    if (!fn32) return nullptr;
+    void* target = emux_shim_lookup_target(fn32);
+    if (!target) return nullptr;
+    uint32_t szGuest = guestMalloc(16u);
+    uint32_t sp = emux_shim_get_thread_sp();
+    EmuxRet2 r = invokeGuestWithState(target, br.guestActAddr, szGuest, 0, 0, sp);
+    uint32_t sz32 = 0;
+    if (szGuest && g_guestArenaBase) std::memcpy(&sz32, g_guestArenaBase + szGuest, 4);
+    guestFree(szGuest);
+    uint32_t ptr32 = static_cast<uint32_t>(r.r0);
+    if (!isGuestPtr(ptr32) || sz32 == 0) return nullptr;
+    void* hostCopy = std::malloc(sz32);
+    if (hostCopy && g_guestArenaBase) std::memcpy(hostCopy, g_guestArenaBase + ptr32, sz32);
+    if (outSize) *outSize = sz32;
+    return hostCopy;
+}
+void cbOnPause(ANativeActivity* act) { invokeActivityCb(act, 3); }
+void cbOnStop(ANativeActivity* act) { invokeActivityCb(act, 4); }
+void cbOnDestroy(ANativeActivity* act) { invokeActivityCb(act, 5); }
+void cbOnWindowFocusChanged(ANativeActivity* act, int focused) { invokeActivityCb(act, 6, static_cast<uint64_t>(focused)); }
+void cbOnNativeWindowCreated(ANativeActivity* act, ANativeWindow* win) { invokeActivityCb(act, 7, wrapNdkPtr(win)); }
+void cbOnNativeWindowResized(ANativeActivity* act, ANativeWindow* win) { invokeActivityCb(act, 8, wrapNdkPtr(win)); }
+void cbOnNativeWindowRedrawNeeded(ANativeActivity* act, ANativeWindow* win) { invokeActivityCb(act, 9, wrapNdkPtr(win)); }
+void cbOnNativeWindowDestroyed(ANativeActivity* act, ANativeWindow* win) { invokeActivityCb(act, 10, wrapNdkPtr(win)); }
+void cbOnInputQueueCreated(ANativeActivity* act, AInputQueue* q) { invokeActivityCb(act, 11, wrapNdkPtr(q)); }
+void cbOnInputQueueDestroyed(ANativeActivity* act, AInputQueue* q) { invokeActivityCb(act, 12, wrapNdkPtr(q)); }
+void cbOnContentRectChanged(ANativeActivity* act, const ARect* rect) {
+    uint32_t r32 = rect ? guestMalloc(16u) : 0;
+    if (r32 && g_guestArenaBase && rect) std::memcpy(g_guestArenaBase + r32, rect, 16);
+    invokeActivityCb(act, 13, r32);
+    if (r32) guestFree(r32);
+}
+void cbOnConfigurationChanged(ANativeActivity* act) { invokeActivityCb(act, 14); }
+void cbOnLowMemory(ANativeActivity* act) { invokeActivityCb(act, 15); }
+
 } // namespace
 
 extern "C" {
@@ -1937,6 +2065,65 @@ void emux_shim_marshal_export_args(uint32_t exportKind, uint64_t* savedArgs4) {
     } else if (exportKind == 2) {
         savedArgs4[0] = wrapJniEnv(reinterpret_cast<JNIEnv*>(savedArgs4[0]));
         savedArgs4[1] = wrapJniHandle(reinterpret_cast<void*>(savedArgs4[1]));
+    } else if (exportKind == 3) {
+        auto* act = reinterpret_cast<ANativeActivity*>(savedArgs4[0]);
+        const void* savedState = reinterpret_cast<const void*>(savedArgs4[1]);
+        size_t savedStateSize = static_cast<size_t>(savedArgs4[2]);
+        if (!act) return;
+        if (!g_guestArenaBase) emux_shim_get_arena();
+
+        uint32_t cb32 = guestCalloc(1u, 64u);
+        uint32_t act32Addr = guestCalloc(1u, sizeof(Arm32NativeActivity));
+        Arm32NativeActivity a32{};
+        a32.callbacks = cb32;
+        a32.vm = wrapJavaVM(act->vm);
+        a32.env = wrapJniEnv(act->env);
+        a32.clazz = wrapJniHandle(act->clazz);
+        a32.internalDataPath = copyHostStrToGuest(act->internalDataPath);
+        a32.externalDataPath = copyHostStrToGuest(act->externalDataPath);
+        a32.sdkVersion = act->sdkVersion;
+        a32.instance = 0;
+        a32.assetManager = wrapNdkPtr(act->assetManager);
+        a32.obbPath = copyHostStrToGuest(act->obbPath);
+        if (act32Addr && g_guestArenaBase) {
+            std::memcpy(g_guestArenaBase + act32Addr, &a32, sizeof(a32));
+        }
+
+        if (act->callbacks) {
+            act->callbacks->onStart = cbOnStart;
+            act->callbacks->onResume = cbOnResume;
+            act->callbacks->onSaveInstanceState = cbOnSaveInstanceState;
+            act->callbacks->onPause = cbOnPause;
+            act->callbacks->onStop = cbOnStop;
+            act->callbacks->onDestroy = cbOnDestroy;
+            act->callbacks->onWindowFocusChanged = cbOnWindowFocusChanged;
+            act->callbacks->onNativeWindowCreated = cbOnNativeWindowCreated;
+            act->callbacks->onNativeWindowResized = cbOnNativeWindowResized;
+            act->callbacks->onNativeWindowRedrawNeeded = cbOnNativeWindowRedrawNeeded;
+            act->callbacks->onNativeWindowDestroyed = cbOnNativeWindowDestroyed;
+            act->callbacks->onInputQueueCreated = cbOnInputQueueCreated;
+            act->callbacks->onInputQueueDestroyed = cbOnInputQueueDestroyed;
+            act->callbacks->onContentRectChanged = cbOnContentRectChanged;
+            act->callbacks->onConfigurationChanged = cbOnConfigurationChanged;
+            act->callbacks->onLowMemory = cbOnLowMemory;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(g_nativeActMutex);
+            NativeActivityBridge br{act, act32Addr, cb32};
+            g_nativeActByHost[act] = br;
+            g_nativeActByGuest[act32Addr] = br;
+        }
+
+        uint32_t ss32 = 0;
+        if (savedState && savedStateSize > 0) {
+            ss32 = guestMalloc(static_cast<uint32_t>(savedStateSize));
+            if (ss32 && g_guestArenaBase) {
+                std::memcpy(g_guestArenaBase + ss32, savedState, savedStateSize);
+            }
+        }
+        savedArgs4[0] = act32Addr;
+        savedArgs4[1] = ss32;
     }
 }
 
@@ -2290,10 +2477,14 @@ EmuxRet2 emux_shim_call_import(
         uint32_t tidToken = g_nextPthreadId++;
         auto* t = new std::thread([target, arg32, tidToken]() {
             tls_guestTid = tidToken;
+            {
+                std::lock_guard<std::mutex> plock(g_pthreadMutex);
+                g_guestThreads[tidToken].hostThr = pthread_self();
+            }
             uint32_t sp = emux_shim_get_thread_sp();
             invokeGuestWithState(target, arg32, 0, 0, 0, sp);
         });
-        g_guestThreads[tidToken] = PthreadRecord{t};
+        g_guestThreads[tidToken] = PthreadRecord{t, 0};
         if (isGuestPtr(tidOut32)) {
             std::memcpy(g_guestArenaBase + tidOut32, &tidToken, 4);
         }
@@ -2377,9 +2568,47 @@ EmuxRet2 emux_shim_call_import(
         c->wait(*m);
         return ret1(0);
     }
-    if (std::strcmp(symName, "pthread_self") == 0) {
-        return ret1(tls_guestTid);
+    if (std::strcmp(symName, "pthread_cond_timedwait_relative_np") == 0) {
+        auto* c = getOrCreateGuestCond(static_cast<uint32_t>(a0));
+        auto* m = getOrCreateGuestMutex(static_cast<uint32_t>(a1));
+        uint32_t tsAddr = static_cast<uint32_t>(a2);
+        if (isGuestPtr(tsAddr)) {
+            struct { int32_t tv_sec; int32_t tv_nsec; } ts32{};
+            std::memcpy(&ts32, g_guestArenaBase + tsAddr, sizeof(ts32));
+            int64_t diffNs = static_cast<int64_t>(ts32.tv_sec) * 1000000000LL + ts32.tv_nsec;
+            if (diffNs <= 0) return ret1(ETIMEDOUT);
+            auto status = c->wait_for(*m, std::chrono::nanoseconds(diffNs));
+            return ret1((status == std::cv_status::timeout) ? ETIMEDOUT : 0);
+        }
+        c->wait(*m);
+        return ret1(0);
     }
+    if (std::strcmp(symName, "pthread_self") == 0) {
+        return ret1(ensureCurrentGuestTid());
+    }
+    if (std::strcmp(symName, "pthread_kill") == 0) {
+        uint32_t tid = static_cast<uint32_t>(a0);
+        int sig = static_cast<int>(a1);
+        pthread_t ht = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_pthreadMutex);
+            auto it = g_guestThreads.find(tid);
+            if (it != g_guestThreads.end()) ht = it->second.hostThr;
+        }
+        if (ht == 0) return ret1(ESRCH);
+        return ret1(static_cast<uint64_t>(pthread_kill(ht, sig)));
+    }
+    if (std::strcmp(symName, "pthread_rwlock_init") == 0) {
+        getOrCreateGuestRwlock(static_cast<uint32_t>(a0));
+        return ret1(0);
+    }
+    if (std::strcmp(symName, "pthread_rwlock_destroy") == 0) return ret1(0);
+    if (std::strcmp(symName, "pthread_rwlock_rdlock") == 0) return ret1(static_cast<uint64_t>(pthread_rwlock_rdlock(getOrCreateGuestRwlock(static_cast<uint32_t>(a0)))));
+    if (std::strcmp(symName, "pthread_rwlock_tryrdlock") == 0) return ret1(static_cast<uint64_t>(pthread_rwlock_tryrdlock(getOrCreateGuestRwlock(static_cast<uint32_t>(a0)))));
+    if (std::strcmp(symName, "pthread_rwlock_wrlock") == 0) return ret1(static_cast<uint64_t>(pthread_rwlock_wrlock(getOrCreateGuestRwlock(static_cast<uint32_t>(a0)))));
+    if (std::strcmp(symName, "pthread_rwlock_trywrlock") == 0) return ret1(static_cast<uint64_t>(pthread_rwlock_trywrlock(getOrCreateGuestRwlock(static_cast<uint32_t>(a0)))));
+    if (std::strcmp(symName, "pthread_rwlock_unlock") == 0) return ret1(static_cast<uint64_t>(pthread_rwlock_unlock(getOrCreateGuestRwlock(static_cast<uint32_t>(a0)))));
+    if (std::strncmp(symName, "pthread_rwlockattr_", 19) == 0) return ret1(0);
     if (std::strcmp(symName, "pthread_equal") == 0) {
         return ret1((static_cast<uint32_t>(a0) == static_cast<uint32_t>(a1)) ? 1u : 0u);
     }
@@ -2611,11 +2840,77 @@ EmuxRet2 emux_shim_call_import(
         if (isGuestPtr(a0) && g_guestArenaBase) std::memset(g_guestArenaBase + static_cast<uint32_t>(a0), 0xFF, 8);
         return ret1(0);
     }
-    if (std::strcmp(symName, "sigaddset") == 0 || std::strcmp(symName, "sigdelset") == 0 || std::strcmp(symName, "sigprocmask") == 0 || std::strcmp(symName, "sigaltstack") == 0) {
+    if (std::strcmp(symName, "sigaddset") == 0 || std::strcmp(symName, "sigdelset") == 0 ||
+        std::strcmp(symName, "sigprocmask") == 0 || std::strcmp(symName, "pthread_sigmask") == 0 ||
+        std::strcmp(symName, "sigaltstack") == 0) {
         return ret1(0);
     }
+    if (std::strcmp(symName, "sigsuspend") == 0) {
+        sigset_t empty{};
+        sigemptyset(&empty);
+        int r = sigsuspend(&empty);
+        syncGuestErrnoFromHost();
+        return ret1(static_cast<uint64_t>(r));
+    }
+    if (std::strcmp(symName, "raise") == 0) return ret1(static_cast<uint64_t>(raise(static_cast<int>(a0))));
+    if (std::strcmp(symName, "kill") == 0) return ret1(static_cast<uint64_t>(kill(static_cast<pid_t>(a0), static_cast<int>(a1))));
     if (std::strcmp(symName, "sigismember") == 0) {
         return ret1(0);
+    }
+    if (std::strcmp(symName, "__stack_chk_fail") == 0) {
+        SHIM_LOGE("Guest triggered __stack_chk_fail()");
+        std::abort();
+    }
+    if (std::strcmp(symName, "uname") == 0) {
+        struct utsname u{};
+        int r = uname(&u);
+        syncGuestErrnoFromHost();
+        if (r == 0 && isGuestPtr(a0) && g_guestArenaBase) {
+            std::strncpy(u.machine, "armv7l", sizeof(u.machine) - 1);
+            u.machine[sizeof(u.machine) - 1] = '\0';
+            std::memcpy(g_guestArenaBase + static_cast<uint32_t>(a0), &u, sizeof(u));
+        }
+        return ret1(static_cast<uint64_t>(r));
+    }
+    if (std::strcmp(symName, "localtime_r") == 0 || std::strcmp(symName, "gmtime_r") == 0 ||
+        std::strcmp(symName, "localtime") == 0 || std::strcmp(symName, "gmtime") == 0) {
+        time_t t = 0;
+        if (std::strcmp(symName, "localtime") == 0 || std::strcmp(symName, "gmtime") == 0) {
+            if (isGuestPtr(a0) && g_guestArenaBase) {
+                int32_t t32 = 0;
+                std::memcpy(&t32, g_guestArenaBase + static_cast<uint32_t>(a0), 4);
+                t = static_cast<time_t>(t32);
+            }
+        } else if (isGuestPtr(a0) && g_guestArenaBase) {
+            int32_t t32 = 0;
+            std::memcpy(&t32, g_guestArenaBase + static_cast<uint32_t>(a0), 4);
+            t = static_cast<time_t>(t32);
+        }
+        struct tm res{};
+        bool isLocal = (std::strncmp(symName, "localtime", 9) == 0);
+        struct tm* p = isLocal ? localtime_r(&t, &res) : gmtime_r(&t, &res);
+        if (!p) return ret1(0);
+        struct {
+            int32_t tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year, tm_wday, tm_yday, tm_isdst;
+            int32_t tm_gmtoff;
+            uint32_t tm_zone;
+        } tm32{};
+        tm32.tm_sec = res.tm_sec; tm32.tm_min = res.tm_min; tm32.tm_hour = res.tm_hour;
+        tm32.tm_mday = res.tm_mday; tm32.tm_mon = res.tm_mon; tm32.tm_year = res.tm_year;
+        tm32.tm_wday = res.tm_wday; tm32.tm_yday = res.tm_yday; tm32.tm_isdst = res.tm_isdst;
+        tm32.tm_gmtoff = static_cast<int32_t>(res.tm_gmtoff);
+        tm32.tm_zone = res.tm_zone ? copyHostStrToGuest(res.tm_zone) : 0;
+        uint32_t dst = (std::strcmp(symName, "localtime_r") == 0 || std::strcmp(symName, "gmtime_r") == 0)
+            ? static_cast<uint32_t>(a1)
+            : guestMalloc(sizeof(tm32));
+        if (isGuestPtr(dst) && g_guestArenaBase) {
+            std::memcpy(g_guestArenaBase + dst, &tm32, sizeof(tm32));
+        }
+        return ret1(dst);
+    }
+    if (std::strcmp(symName, "setlocale") == 0) {
+        const char* r = setlocale(static_cast<int>(a0), reinterpret_cast<const char*>(guestToHost(a1)));
+        return ret1(r ? copyHostStrToGuest(r) : 0);
     }
     if (std::strcmp(symName, "__errno") == 0) {
         return ret1(getGuestErrno32Ptr());
@@ -2830,6 +3125,22 @@ EmuxRet2 emux_shim_call_import(
         g_dlopenHandles[tok] = h;
         return ret1(tok);
     }
+    if (std::strcmp(symName, "dlerror") == 0) {
+        const char* e = dlerror();
+        return ret1(e ? copyHostStrToGuest(e) : 0);
+    }
+    if (std::strcmp(symName, "dlclose") == 0) {
+        void* h = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(g_moduleMutex);
+            auto it = g_dlopenHandles.find(static_cast<uint32_t>(a0));
+            if (it != g_dlopenHandles.end()) {
+                h = it->second;
+                g_dlopenHandles.erase(it);
+            }
+        }
+        return ret1(h ? static_cast<uint64_t>(dlclose(h)) : 0);
+    }
     if (std::strcmp(symName, "dlsym") == 0 || std::strcmp(symName, "eglGetProcAddress") == 0) {
         const char* targetSym = reinterpret_cast<const char*>(guestToHost(std::strcmp(symName, "dlsym") == 0 ? a1 : a0));
         if (!targetSym) return ret1(0);
@@ -3009,6 +3320,70 @@ EmuxRet2 emux_shim_call_import(
     if (std::strcmp(symName, "ALooper_acquire") == 0) { ALooper_acquire(unwrapNdkPtr<ALooper*>(a0)); return ret1(0); }
     if (std::strcmp(symName, "ALooper_release") == 0) { ALooper_release(unwrapNdkPtr<ALooper*>(a0)); return ret1(0); }
     if (std::strcmp(symName, "ALooper_wake") == 0) { ALooper_wake(unwrapNdkPtr<ALooper*>(a0)); return ret1(0); }
+    if (std::strcmp(symName, "ALooper_pollAll") == 0 || std::strcmp(symName, "ALooper_pollOnce") == 0) {
+        int* fd = reinterpret_cast<int*>(guestToHost(a1));
+        int* ev = reinterpret_cast<int*>(guestToHost(a2));
+        int r = (std::strcmp(symName, "ALooper_pollAll") == 0)
+            ? ALooper_pollAll(static_cast<int>(a0), fd, ev, nullptr)
+            : ALooper_pollOnce(static_cast<int>(a0), fd, ev, nullptr);
+        return ret1(static_cast<uint64_t>(r));
+    }
+    if (std::strcmp(symName, "ANativeActivity_finish") == 0 ||
+        std::strcmp(symName, "ANativeActivity_setWindowFormat") == 0 ||
+        std::strcmp(symName, "ANativeActivity_setWindowFlags") == 0 ||
+        std::strcmp(symName, "ANativeActivity_showSoftInput") == 0 ||
+        std::strcmp(symName, "ANativeActivity_hideSoftInput") == 0) {
+        ANativeActivity* hostAct = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(g_nativeActMutex);
+            auto it = g_nativeActByGuest.find(static_cast<uint32_t>(a0));
+            if (it != g_nativeActByGuest.end()) hostAct = it->second.hostAct;
+        }
+        if (hostAct) {
+            if (std::strcmp(symName, "ANativeActivity_finish") == 0) ANativeActivity_finish(hostAct);
+            else if (std::strcmp(symName, "ANativeActivity_setWindowFormat") == 0) ANativeActivity_setWindowFormat(hostAct, static_cast<int32_t>(a1));
+            else if (std::strcmp(symName, "ANativeActivity_setWindowFlags") == 0) ANativeActivity_setWindowFlags(hostAct, static_cast<uint32_t>(a1), static_cast<uint32_t>(a2));
+            else if (std::strcmp(symName, "ANativeActivity_showSoftInput") == 0) ANativeActivity_showSoftInput(hostAct, static_cast<uint32_t>(a1));
+            else ANativeActivity_hideSoftInput(hostAct, static_cast<uint32_t>(a1));
+        }
+        return ret1(0);
+    }
+    if (std::strcmp(symName, "AInputQueue_attachLooper") == 0) {
+        AInputQueue_attachLooper(unwrapNdkPtr<AInputQueue*>(a0), unwrapNdkPtr<ALooper*>(a1), static_cast<int>(a2), nullptr, nullptr);
+        return ret1(0);
+    }
+    if (std::strcmp(symName, "AInputQueue_detachLooper") == 0) { AInputQueue_detachLooper(unwrapNdkPtr<AInputQueue*>(a0)); return ret1(0); }
+    if (std::strcmp(symName, "AInputQueue_hasEvents") == 0) return ret1(static_cast<uint64_t>(AInputQueue_hasEvents(unwrapNdkPtr<AInputQueue*>(a0))));
+    if (std::strcmp(symName, "AInputQueue_getEvent") == 0) {
+        AInputEvent* ev = nullptr;
+        int32_t r = AInputQueue_getEvent(unwrapNdkPtr<AInputQueue*>(a0), &ev);
+        if (r >= 0 && ev && isGuestPtr(a1) && g_guestArenaBase) {
+            uint32_t tok = wrapNdkPtr(ev);
+            std::memcpy(g_guestArenaBase + static_cast<uint32_t>(a1), &tok, 4);
+        }
+        return ret1(static_cast<uint64_t>(r));
+    }
+    if (std::strcmp(symName, "AInputQueue_preDispatchEvent") == 0) {
+        return ret1(static_cast<uint64_t>(AInputQueue_preDispatchEvent(unwrapNdkPtr<AInputQueue*>(a0), unwrapNdkPtr<AInputEvent*>(a1))));
+    }
+    if (std::strcmp(symName, "AInputQueue_finishEvent") == 0) {
+        AInputQueue_finishEvent(unwrapNdkPtr<AInputQueue*>(a0), unwrapNdkPtr<AInputEvent*>(a1), static_cast<int>(a2));
+        return ret1(0);
+    }
+    if (std::strcmp(symName, "AInputEvent_getType") == 0) return ret1(static_cast<uint64_t>(AInputEvent_getType(unwrapNdkPtr<const AInputEvent*>(a0))));
+    if (std::strcmp(symName, "AInputEvent_getSource") == 0) return ret1(static_cast<uint64_t>(AInputEvent_getSource(unwrapNdkPtr<const AInputEvent*>(a0))));
+    if (std::strcmp(symName, "AMotionEvent_getAction") == 0) return ret1(static_cast<uint64_t>(AMotionEvent_getAction(unwrapNdkPtr<const AInputEvent*>(a0))));
+    if (std::strcmp(symName, "AMotionEvent_getPointerCount") == 0) return ret1(static_cast<uint64_t>(AMotionEvent_getPointerCount(unwrapNdkPtr<const AInputEvent*>(a0))));
+    if (std::strcmp(symName, "AMotionEvent_getPointerId") == 0) return ret1(static_cast<uint64_t>(AMotionEvent_getPointerId(unwrapNdkPtr<const AInputEvent*>(a0), static_cast<size_t>(a1))));
+    if (std::strcmp(symName, "AMotionEvent_getX") == 0) return ret1(f32ToU64(AMotionEvent_getX(unwrapNdkPtr<const AInputEvent*>(a0), static_cast<size_t>(a1))));
+    if (std::strcmp(symName, "AMotionEvent_getY") == 0) return ret1(f32ToU64(AMotionEvent_getY(unwrapNdkPtr<const AInputEvent*>(a0), static_cast<size_t>(a1))));
+    if (std::strcmp(symName, "AMotionEvent_getRawX") == 0) return ret1(f32ToU64(AMotionEvent_getRawX(unwrapNdkPtr<const AInputEvent*>(a0), static_cast<size_t>(a1))));
+    if (std::strcmp(symName, "AMotionEvent_getRawY") == 0) return ret1(f32ToU64(AMotionEvent_getRawY(unwrapNdkPtr<const AInputEvent*>(a0), static_cast<size_t>(a1))));
+    if (std::strcmp(symName, "AMotionEvent_getPressure") == 0) return ret1(f32ToU64(AMotionEvent_getPressure(unwrapNdkPtr<const AInputEvent*>(a0), static_cast<size_t>(a1))));
+    if (std::strcmp(symName, "AMotionEvent_getSize") == 0) return ret1(f32ToU64(AMotionEvent_getSize(unwrapNdkPtr<const AInputEvent*>(a0), static_cast<size_t>(a1))));
+    if (std::strcmp(symName, "AMotionEvent_getAxisValue") == 0) return ret1(f32ToU64(AMotionEvent_getAxisValue(unwrapNdkPtr<const AInputEvent*>(a0), static_cast<int32_t>(a1), static_cast<size_t>(a2))));
+    if (std::strcmp(symName, "AKeyEvent_getAction") == 0) return ret1(static_cast<uint64_t>(AKeyEvent_getAction(unwrapNdkPtr<const AInputEvent*>(a0))));
+    if (std::strcmp(symName, "AKeyEvent_getKeyCode") == 0) return ret1(static_cast<uint64_t>(AKeyEvent_getKeyCode(unwrapNdkPtr<const AInputEvent*>(a0))));
 
     // 6d. EGL pointer/config safe bridging (prevents 64-bit handle truncation & EGLConfig array size mismatch)
     if (std::strcmp(symName, "eglGetDisplay") == 0) {

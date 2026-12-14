@@ -260,6 +260,10 @@ void A64Emitter::emitSbfm32(uint8_t rd, uint8_t rn, uint8_t immr, uint8_t imms) 
     emitU32(0x13000000u | ((immr & 31u) << 16) | ((imms & 31u) << 10) | ((rn & 31u) << 5) | (rd & 31u));
 }
 
+void A64Emitter::emitBfm32(uint8_t rd, uint8_t rn, uint8_t immr, uint8_t imms) {
+    emitU32(0x33000000u | ((immr & 31u) << 16) | ((imms & 31u) << 10) | ((rn & 31u) << 5) | (rd & 31u));
+}
+
 void A64Emitter::emitLslImm32(uint8_t rd, uint8_t rn, uint8_t shift) {
     shift &= 31u;
     if (shift == 0) { emitMovReg32(rd, rn); return; }
@@ -613,6 +617,8 @@ void A64Emitter::translateInsn(const A32Insn& insn, const Elf32Image& image, A64
         case A32Op::Sxth: emitSbfm32(rd, rm, 0, 15); break;
         case A32Op::Ubfx: emitUbfm32(rd, rn, insn.lsb, static_cast<uint8_t>(insn.lsb + insn.width - 1)); break;
         case A32Op::Sbfx: emitSbfm32(rd, rn, insn.lsb, static_cast<uint8_t>(insn.lsb + insn.width - 1)); break;
+        case A32Op::Bfi:  emitBfm32(rd, rn, static_cast<uint8_t>((32u - insn.lsb) & 31u), static_cast<uint8_t>((insn.width - 1u) & 31u)); break;
+        case A32Op::Bfc:  emitBfm32(rd, 31u, static_cast<uint8_t>((32u - insn.lsb) & 31u), static_cast<uint8_t>((insn.width - 1u) & 31u)); break;
         case A32Op::Lsl: emitLslImm32(rd, rm, static_cast<uint8_t>(insn.imm)); break;
         case A32Op::Lsr: emitLsrImm32(rd, rm, static_cast<uint8_t>(insn.imm)); break;
         case A32Op::Asr: emitAsrImm32(rd, rm, static_cast<uint8_t>(insn.imm)); break;
@@ -778,6 +784,13 @@ void A64Emitter::translateInsn(const A32Insn& insn, const Elf32Image& image, A64
         case A32Op::VmulVec:
             emitNeonVecOp(insn.op, insn.vd, insn.vn, insn.vm, insn.isQuad, insn.isVecFloat, insn.vecElemSize);
             break;
+        case A32Op::Vdup: {
+            uint32_t q = insn.isQuad ? (1u << 30) : 0u;
+            uint32_t imm5 = 1u << (insn.vecElemSize & 3u);
+            uint8_t vd = insn.isQuad ? static_cast<uint8_t>(insn.vd >> 1) : insn.vd;
+            emitU32(0x0E000C00u | q | (imm5 << 16) | ((rn & 31u) << 5) | (vd & 31u));
+            break;
+        }
         case A32Op::Vld1:
         case A32Op::Vst1:
             emitComputeGuestAddr(insn.rn, false, 0, 0, true, 0, true);
@@ -1066,6 +1079,7 @@ A64EmitResult A64Emitter::emitFromElf32(const Elf32Image& image) {
         uint32_t exportKind = 0;
         if (exp.name == "JNI_OnLoad" || exp.name == "JNI_OnUnload") exportKind = 1;
         else if (exp.name.rfind("Java_", 0) == 0) exportKind = 2;
+        else if (exp.name == "ANativeActivity_onCreate") exportKind = 3;
         emitExportTrampoline(trampOff, targetOff, exportKind);
 
         RecompiledExport re{};

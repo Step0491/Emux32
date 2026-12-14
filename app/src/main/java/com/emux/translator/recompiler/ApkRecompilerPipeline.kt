@@ -151,6 +151,11 @@ object ApkRecompilerPipeline {
                     val libName = entry.name.substringAfterLast('/')
                     val pct = 0.10f + (idx.toFloat() / totalLibs) * 0.55f
 
+                    if (libName == "libc++_shared.so") {
+                        EmuxLogger.i(TAG, "Skipping 32-bit libc++_shared.so; bundling host arm64-v8a STL for libemux_shim.so")
+                        return@forEachIndexed
+                    }
+
                     val customOverride = customShimDir?.let { File(it, libName) }?.takeIf { it.exists() && it.isFile }
                     if (customOverride != null) {
                         onProgress("Using native arm64-v8a override for $libName...", pct)

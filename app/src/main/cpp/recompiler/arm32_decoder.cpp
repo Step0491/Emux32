@@ -73,6 +73,18 @@ bool tryDecodeVfp32(uint32_t word, A32Insn& insn) {
         return true;
     }
 
+    // VDUP.{8,16,32} Qd/Dd, Rt: 0x0E800B10 (mask 0x0F900F50)
+    if (isDouble && (word & 0x0F900F50u) == 0x0E800B10u) {
+        insn.op = A32Op::Vdup;
+        insn.isQuad = ((word >> 21) & 1u) != 0;
+        uint32_t b = (word >> 22) & 1u;
+        uint32_t e = (word >> 5) & 1u;
+        insn.vecElemSize = b ? 0 : (e ? 1 : 2);
+        insn.vd = decodeVfpReg((word >> 16) & 0xFu, (word >> 7) & 1u, true);
+        insn.rn = static_cast<uint8_t>((word >> 12) & 0xFu);
+        return true;
+    }
+
     // VMOV Rt, Sn / VMOV Sn, Rt: 0x0E000A10 / 0x0E100A10
     if (!isDouble && (word & 0x0FE00F7Fu) == 0x0E000A10u) {
         bool toCore = ((word >> 20) & 1u) != 0;
@@ -326,6 +338,15 @@ A32Insn Arm32Decoder::decodeArm(uint32_t pc, uint32_t word) {
         insn.rn = static_cast<uint8_t>(word & 0xFu);
         insn.lsb = static_cast<uint8_t>((word >> 7) & 0x1Fu);
         insn.width = static_cast<uint8_t>(((word >> 16) & 0x1Fu) + 1u);
+        return insn;
+    }
+    if ((word & 0x0FE00070u) == 0x07C00010u) {
+        insn.rd = static_cast<uint8_t>((word >> 12) & 0xFu);
+        insn.rn = static_cast<uint8_t>(word & 0xFu);
+        insn.op = (insn.rn == 15) ? A32Op::Bfc : A32Op::Bfi;
+        insn.lsb = static_cast<uint8_t>((word >> 7) & 0x1Fu);
+        uint8_t msb = static_cast<uint8_t>((word >> 16) & 0x1Fu);
+        insn.width = (msb >= insn.lsb) ? static_cast<uint8_t>(msb - insn.lsb + 1u) : 1u;
         return insn;
     }
 
@@ -695,11 +716,30 @@ A32Insn Arm32Decoder::decodeThumb(uint32_t pc, const uint8_t* ptr, size_t maxByt
             insn.op = (insn.ra == 15) ? A32Op::Mul : A32Op::Mla;
             return insn;
         }
-        if ((hw1 & 0xFFF0u) == 0xFB90u || (hw1 & 0xFFF0u) == 0xFBB0u) {
+        if ((hw1 & 0xFFF0u) == 0xFBB0u || (hw1 & 0xFFF0u) == 0xFB90u) {
             insn.op = ((hw1 & 0x0020u) != 0) ? A32Op::Udiv : A32Op::Sdiv;
             insn.rn = static_cast<uint8_t>(hw1 & 0xFu);
             insn.rd = static_cast<uint8_t>((hw2 >> 8) & 0xFu);
             insn.rm = static_cast<uint8_t>(hw2 & 0xFu);
+            return insn;
+        }
+
+        // Thumb-2 BFI / BFC / UBFX / SBFX
+        if ((hw1 & 0xFFF0u) == 0xF360u && (hw2 & 0x8020u) == 0x0000u) {
+            insn.rn = static_cast<uint8_t>(hw1 & 0xFu);
+            insn.rd = static_cast<uint8_t>((hw2 >> 8) & 0xFu);
+            insn.op = (insn.rn == 15) ? A32Op::Bfc : A32Op::Bfi;
+            insn.lsb = static_cast<uint8_t>(((hw2 >> 10) & 0x1Cu) | ((hw2 >> 6) & 3u));
+            uint8_t msb = static_cast<uint8_t>(hw2 & 0x1Fu);
+            insn.width = (msb >= insn.lsb) ? static_cast<uint8_t>(msb - insn.lsb + 1u) : 1u;
+            return insn;
+        }
+        if (((hw1 & 0xFFF0u) == 0xF3C0u || (hw1 & 0xFFF0u) == 0xF340u) && (hw2 & 0x8020u) == 0x0000u) {
+            insn.op = ((hw1 & 0x0080u) != 0) ? A32Op::Ubfx : A32Op::Sbfx;
+            insn.rn = static_cast<uint8_t>(hw1 & 0xFu);
+            insn.rd = static_cast<uint8_t>((hw2 >> 8) & 0xFu);
+            insn.lsb = static_cast<uint8_t>(((hw2 >> 10) & 0x1Cu) | ((hw2 >> 6) & 3u));
+            insn.width = static_cast<uint8_t>((hw2 & 0x1Fu) + 1u);
             return insn;
         }
 
