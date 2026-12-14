@@ -5,8 +5,12 @@
 #include "elf32_parser.h"
 #include "elf64_writer.h"
 
+#include <dlfcn.h>
+#include <signal.h>
 #include <sstream>
 #include <string>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #define REC_TAG "EmuxRecompiler"
 #define REC_LOGI(...) __android_log_print(ANDROID_LOG_INFO, REC_TAG, __VA_ARGS__)
@@ -95,6 +99,87 @@ Java_com_emux_translator_nativebridge_NativeRecompiler_nativeRecompileSo(
 
     REC_LOGI("Recompile success: %s", oss.str().c_str());
     return env->NewStringUTF(oss.str().c_str());
+}
+
+static int g_verifyPipeFd = -1;
+static void verifySigHandler(int sig, siginfo_t* info, void* /*uctx*/) {
+    if (g_verifyPipeFd >= 0) {
+        char buf[128];
+        uintptr_t addr = info ? reinterpret_cast<uintptr_t>(info->si_addr) : 0;
+        int n = snprintf(buf, sizeof(buf), "SIGNAL %d si_addr=0x%llx", sig, static_cast<unsigned long long>(addr));
+        if (n > 0) write(g_verifyPipeFd, buf, static_cast<size_t>(n));
+    }
+    _exit(100 + sig);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_emux_translator_nativebridge_NativeRecompiler_nativeVerifyElf64Load(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jstring soPath,
+    jstring shimPath
+) {
+    std::string so = jstringToStd(env, soPath);
+    std::string shim = jstringToStd(env, shimPath);
+    int pfd[2]{-1, -1};
+    if (pipe(pfd) != 0) return env->NewStringUTF("PIPE_ERR");
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return env->NewStringUTF("FORK_ERR");
+    }
+    if (pid == 0) {
+        close(pfd[0]);
+        g_verifyPipeFd = pfd[1];
+        alarm(2);
+        struct sigaction sa{};
+        sa.sa_sigaction = verifySigHandler;
+        sa.sa_flags = SA_SIGINFO;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGSEGV, &sa, nullptr);
+        sigaction(SIGILL, &sa, nullptr);
+        sigaction(SIGBUS, &sa, nullptr);
+        sigaction(SIGABRT, &sa, nullptr);
+        sigaction(SIGALRM, &sa, nullptr);
+
+        if (!shim.empty()) {
+            void* sh = dlopen(shim.c_str(), RTLD_NOW | RTLD_GLOBAL);
+            if (!sh) {
+                const char* e = dlerror();
+                std::string msg = std::string("SHIM_DLOPEN_ERR: ") + (e ? e : "unknown");
+                write(pfd[1], msg.c_str(), msg.size());
+                _exit(2);
+            }
+        }
+        void* h = dlopen(so.c_str(), RTLD_NOW);
+        if (!h) {
+            const char* e = dlerror();
+            std::string msg = std::string("DLOPEN_ERR: ") + (e ? e : "unknown");
+            write(pfd[1], msg.c_str(), msg.size());
+            _exit(3);
+        }
+        const char ok[] = "DLOPEN_OK";
+        write(pfd[1], ok, sizeof(ok) - 1);
+        _exit(0);
+    }
+
+    close(pfd[1]);
+    char buf[512]{};
+    ssize_t total = 0;
+    while (total < static_cast<ssize_t>(sizeof(buf) - 1)) {
+        ssize_t n = read(pfd[0], buf + total, sizeof(buf) - 1 - total);
+        if (n <= 0) break;
+        total += n;
+    }
+    close(pfd[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    if (total == 0) {
+        snprintf(buf, sizeof(buf), "EXIT_STATUS_%d", status);
+    }
+    return env->NewStringUTF(buf);
 }
 
 } // extern "C"

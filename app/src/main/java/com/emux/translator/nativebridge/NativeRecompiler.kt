@@ -34,6 +34,12 @@ object NativeRecompiler {
 
     external fun nativeInspectElf(inputSoPath: String): String
     external fun nativeRecompileSo(inputSoPath: String, outputSoPath: String, guestBias: Long): String
+    external fun nativeVerifyElf64Load(soPath: String, shimPath: String): String
+
+    fun verifyRecompiledSo(soPath: String, shimPath: String): String {
+        if (!isLoaded) return "NOT_LOADED"
+        return nativeVerifyElf64Load(soPath, shimPath)
+    }
 
     fun recompileSharedLibrary(
         inputSoPath: String,

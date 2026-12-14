@@ -212,6 +212,13 @@ object ApkRecompilerPipeline {
                     EmuxLogger.w(TAG, "libc++_shared.so not found in host package; relying on static STL or system STL")
                 }
 
+                // Isolated fork() dlopen verification of recompiled .so libraries
+                for ((entryPath, soFile) in recompiledFiles) {
+                    if (entryPath.endsWith("libemux_shim.so") || entryPath.endsWith("libc++_shared.so")) continue
+                    val verify = NativeRecompiler.verifyRecompiledSo(soFile.absolutePath, shimFile.absolutePath)
+                    EmuxLogger.i(TAG, "[VerifyLoad] ${entryPath.substringAfterLast('/')} -> $verify")
+                }
+
                 onProgress("Repackaging, patching manifest & aligning 64-bit APK...", 0.72f)
                 val countingOut = CountingOutputStream(BufferedOutputStream(FileOutputStream(unsignedApk)))
                 ZipOutputStream(countingOut).use { zos ->
