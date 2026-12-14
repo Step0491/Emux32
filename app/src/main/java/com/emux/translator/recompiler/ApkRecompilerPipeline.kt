@@ -212,10 +212,19 @@ object ApkRecompilerPipeline {
                     EmuxLogger.w(TAG, "libc++_shared.so not found in host package; relying on static STL or system STL")
                 }
 
-                // Isolated fork() dlopen verification of recompiled .so libraries
+                // Isolated fork() dlopen verification of recompiled .so libraries (preloading host STL, shim & sibling .so)
+                val preloadList = buildList {
+                    cppShared?.let { add(it.absolutePath) }
+                    add(shimFile.absolutePath)
+                    for ((p, f) in recompiledFiles) {
+                        if (!p.endsWith("libemux_shim.so") && !p.endsWith("libc++_shared.so")) {
+                            add(f.absolutePath)
+                        }
+                    }
+                }
                 for ((entryPath, soFile) in recompiledFiles) {
                     if (entryPath.endsWith("libemux_shim.so") || entryPath.endsWith("libc++_shared.so")) continue
-                    val verify = NativeRecompiler.verifyRecompiledSo(soFile.absolutePath, shimFile.absolutePath)
+                    val verify = NativeRecompiler.verifyRecompiledSo(soFile.absolutePath, preloadList)
                     EmuxLogger.i(TAG, "[VerifyLoad] ${entryPath.substringAfterLast('/')} -> $verify")
                 }
 

@@ -10,7 +10,9 @@
 #include <sstream>
 #include <string>
 #include <sys/wait.h>
+#include <ucontext.h>
 #include <unistd.h>
+#include <vector>
 
 #define REC_TAG "EmuxRecompiler"
 #define REC_LOGI(...) __android_log_print(ANDROID_LOG_INFO, REC_TAG, __VA_ARGS__)
@@ -102,11 +104,28 @@ Java_com_emux_translator_nativebridge_NativeRecompiler_nativeRecompileSo(
 }
 
 static int g_verifyPipeFd = -1;
-static void verifySigHandler(int sig, siginfo_t* info, void* /*uctx*/) {
+static void verifySigHandler(int sig, siginfo_t* info, void* uctxVoid) {
     if (g_verifyPipeFd >= 0) {
-        char buf[128];
+        char buf[320];
         uintptr_t addr = info ? reinterpret_cast<uintptr_t>(info->si_addr) : 0;
+#ifdef __aarch64__
+        auto* uc = reinterpret_cast<ucontext_t*>(uctxVoid);
+        uint64_t pc = uc ? uc->uc_mcontext.pc : 0;
+        uint64_t lr = uc ? uc->uc_mcontext.regs[30] : 0;
+        uint64_t x0 = uc ? uc->uc_mcontext.regs[0] : 0;
+        uint64_t w19 = uc ? (uc->uc_mcontext.regs[19] & 0xFFFFFFFFULL) : 0;
+        uint64_t w20 = uc ? (uc->uc_mcontext.regs[20] & 0xFFFFFFFFULL) : 0;
+        uint64_t x28 = uc ? uc->uc_mcontext.regs[28] : 0;
+        int n = snprintf(buf, sizeof(buf),
+            "SIGNAL %d si_addr=0x%llx pc=0x%llx lr=0x%llx w19=0x%llx w20=0x%llx x0=0x%llx x28=0x%llx",
+            sig, static_cast<unsigned long long>(addr),
+            static_cast<unsigned long long>(pc), static_cast<unsigned long long>(lr),
+            static_cast<unsigned long long>(w19), static_cast<unsigned long long>(w20),
+            static_cast<unsigned long long>(x0), static_cast<unsigned long long>(x28));
+#else
+        (void)uctxVoid;
         int n = snprintf(buf, sizeof(buf), "SIGNAL %d si_addr=0x%llx", sig, static_cast<unsigned long long>(addr));
+#endif
         if (n > 0) write(g_verifyPipeFd, buf, static_cast<size_t>(n));
     }
     _exit(100 + sig);
@@ -117,10 +136,19 @@ Java_com_emux_translator_nativebridge_NativeRecompiler_nativeVerifyElf64Load(
     JNIEnv* env,
     jobject /* thiz */,
     jstring soPath,
-    jstring shimPath
+    jobjectArray preloadPaths
 ) {
     std::string so = jstringToStd(env, soPath);
-    std::string shim = jstringToStd(env, shimPath);
+    std::vector<std::string> preloads;
+    if (preloadPaths) {
+        jsize n = env->GetArrayLength(preloadPaths);
+        for (jsize i = 0; i < n; ++i) {
+            auto jstr = reinterpret_cast<jstring>(env->GetObjectArrayElement(preloadPaths, i));
+            std::string p = jstringToStd(env, jstr);
+            if (!p.empty()) preloads.push_back(std::move(p));
+            if (jstr) env->DeleteLocalRef(jstr);
+        }
+    }
     int pfd[2]{-1, -1};
     if (pipe(pfd) != 0) return env->NewStringUTF("PIPE_ERR");
 
@@ -144,14 +172,9 @@ Java_com_emux_translator_nativebridge_NativeRecompiler_nativeVerifyElf64Load(
         sigaction(SIGABRT, &sa, nullptr);
         sigaction(SIGALRM, &sa, nullptr);
 
-        if (!shim.empty()) {
-            void* sh = dlopen(shim.c_str(), RTLD_NOW | RTLD_GLOBAL);
-            if (!sh) {
-                const char* e = dlerror();
-                std::string msg = std::string("SHIM_DLOPEN_ERR: ") + (e ? e : "unknown");
-                write(pfd[1], msg.c_str(), msg.size());
-                _exit(2);
-            }
+        for (const auto& pre : preloads) {
+            if (pre == so) continue;
+            dlopen(pre.c_str(), RTLD_NOW | RTLD_GLOBAL);
         }
         void* h = dlopen(so.c_str(), RTLD_NOW);
         if (!h) {
