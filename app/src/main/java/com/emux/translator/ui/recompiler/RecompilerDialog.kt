@@ -188,41 +188,10 @@ fun RecompilerDialog(
                 if (result?.success == true && result.outputApk != null) {
                     Text(
                         text = "Saved to: ${result.outputApk.absolutePath}",
-                        color = Color(0xFF94A3B8),
-                        fontSize = 11.sp
+                        color = Color(0xFF10B981),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
                     )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Button(
-                            onClick = { onInstallApk(result.outputApk) },
-                            modifier = Modifier.weight(1f),
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF10B981))
-                        ) {
-                            Icon(Icons.Default.InstallMobile, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Install")
-                        }
-                        OutlinedButton(
-                            onClick = { onSaveAsApk(result.outputApk) },
-                            modifier = Modifier.weight(1f),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFF38BDF8))
-                        ) {
-                            Icon(Icons.Default.SaveAs, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Save As")
-                        }
-                    }
-                    OutlinedButton(
-                        onClick = { onShareApk(result.outputApk) },
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFCBD5E1))
-                    ) {
-                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Share APK")
-                    }
                 } else {
                     Button(
                         onClick = onStartRecompile,

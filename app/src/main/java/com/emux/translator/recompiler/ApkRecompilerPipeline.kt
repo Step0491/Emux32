@@ -196,19 +196,20 @@ object ApkRecompilerPipeline {
                     recompiledFiles["lib/arm64-v8a/$libName"] = outSo
                 }
 
-                // Inject libemux_shim.so and libc++_shared.so from our own arm64-v8a nativeLibraryDir
-                val nativeLibDir = File(context.applicationInfo.nativeLibraryDir)
-                val shimFile = File(nativeLibDir, "libemux_shim.so")
-                if (shimFile.exists()) {
-                    recompiledFiles["lib/arm64-v8a/libemux_shim.so"] = shimFile
+                // Inject libemux_shim.so and libc++_shared.so (from nativeLibraryDir or fallback to host APK lib/arm64-v8a/)
+                val shimFile = resolveHostNativeLib(context, workDir, "libemux_shim.so")
+                    ?: return ApkRecompileResult(
+                        success = false,
+                        recompiledLibs = recompiledStats,
+                        errorMessage = "Internal error: libemux_shim.so not found in Emux32 host package."
+                    )
+                recompiledFiles["lib/arm64-v8a/libemux_shim.so"] = shimFile
+
+                val cppShared = resolveHostNativeLib(context, workDir, "libc++_shared.so")
+                if (cppShared != null) {
+                    recompiledFiles["lib/arm64-v8a/libc++_shared.so"] = cppShared
                 } else {
-                    EmuxLogger.w(TAG, "libemux_shim.so not found in ${nativeLibDir.absolutePath}")
-                }
-                if (!recompiledFiles.containsKey("lib/arm64-v8a/libc++_shared.so")) {
-                    val cppShared = File(nativeLibDir, "libc++_shared.so")
-                    if (cppShared.exists()) {
-                        recompiledFiles["lib/arm64-v8a/libc++_shared.so"] = cppShared
-                    }
+                    EmuxLogger.w(TAG, "libc++_shared.so not found in host package; relying on static STL or system STL")
                 }
 
                 onProgress("Repackaging, patching manifest & aligning 64-bit APK...", 0.72f)
@@ -277,6 +278,34 @@ object ApkRecompilerPipeline {
         } finally {
             workDir.deleteRecursively()
         }
+    }
+
+    private fun resolveHostNativeLib(context: Context, workDir: File, libName: String): File? {
+        val nativeLibDir = File(context.applicationInfo.nativeLibraryDir)
+        val direct = File(nativeLibDir, libName)
+        if (direct.exists() && direct.isFile) return direct
+
+        val hostApks = buildList {
+            context.applicationInfo.sourceDir?.let { add(it) }
+            context.applicationInfo.splitSourceDirs?.let { addAll(it) }
+        }
+        val entryPath = "lib/arm64-v8a/$libName"
+        for (apkPath in hostApks) {
+            val apkFile = File(apkPath)
+            if (!apkFile.exists()) continue
+            ZipFile(apkFile).use { zip ->
+                val entry = zip.getEntry(entryPath)
+                if (entry != null && !entry.isDirectory) {
+                    val outFile = File(workDir, libName)
+                    zip.getInputStream(entry).use { input ->
+                        FileOutputStream(outFile).use { output -> input.copyTo(output) }
+                    }
+                    EmuxLogger.i(TAG, "Extracted $libName from host APK ($apkPath)")
+                    return outFile
+                }
+            }
+        }
+        return null
     }
 
     private fun isSignatureEntry(name: String): Boolean {
