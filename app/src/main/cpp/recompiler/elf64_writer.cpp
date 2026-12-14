@@ -217,8 +217,9 @@ bool Elf64Writer::writeSharedLibrary(
     const uint64_t guestDataOff = alignUp(guestInitOff + guestInitSize, 16);
     const uint64_t guestDataSize = sourceImage.flatImage.size();
     const uint64_t rwEnd = guestDataOff + guestDataSize;
-    const uint64_t shdrOff = alignUp(rwEnd, 8);
-    const uint64_t totalFileSize = shdrOff + sizeof(Elf64_Shdr);
+    const uint64_t shstrOff = alignUp(rwEnd, 8);
+    const uint64_t shdrOff = shstrOff + 8; // 1-byte "\0" .shstrtab padded to 8
+    const uint64_t totalFileSize = shdrOff + 2 * sizeof(Elf64_Shdr);
 
     std::vector<Elf64_Dyn> dynEntries;
     auto pushDyn = [&](Elf64_Sxword tag, Elf64_Xword val) {
@@ -262,8 +263,8 @@ bool Elf64Writer::writeSharedLibrary(
     ehdr.e_phentsize = sizeof(Elf64_Phdr);
     ehdr.e_phnum = kPhnum;
     ehdr.e_shentsize = sizeof(Elf64_Shdr);
-    ehdr.e_shnum = 1;
-    ehdr.e_shstrndx = 0;
+    ehdr.e_shnum = 2;
+    ehdr.e_shstrndx = 1;
     std::memcpy(outBuf.data(), &ehdr, sizeof(ehdr));
 
     // Elf64_Phdr[4]
@@ -419,6 +420,14 @@ bool Elf64Writer::writeSharedLibrary(
     if (!sourceImage.flatImage.empty()) {
         std::memcpy(outBuf.data() + guestDataOff, sourceImage.flatImage.data(), guestDataSize);
     }
+
+    // Section headers: [0] SHT_NULL, [1] SHT_STRTAB (.shstrtab, 1-byte "\0")
+    Elf64_Shdr shdrs[2]{};
+    shdrs[1].sh_type = SHT_STRTAB;
+    shdrs[1].sh_offset = shstrOff;
+    shdrs[1].sh_size = 1;
+    shdrs[1].sh_addralign = 1;
+    std::memcpy(outBuf.data() + shdrOff, shdrs, sizeof(shdrs));
 
     std::ofstream ofs(outputPath, std::ios::binary | std::ios::trunc);
     if (!ofs.is_open()) {
