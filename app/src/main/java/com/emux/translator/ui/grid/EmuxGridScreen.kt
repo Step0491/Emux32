@@ -9,6 +9,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Terminal
@@ -32,6 +33,7 @@ fun EmuxGridScreen(
     games: List<EmuxRom>,
     currentPathLabel: String,
     onGameClick: (EmuxRom) -> Unit,
+    onPickApkClick: () -> Unit = {},
     onChangePathClick: () -> Unit,
     onShowLogsClick: () -> Unit = {},
     onCheckUpdatesClick: () -> Unit = {}
@@ -69,8 +71,17 @@ fun EmuxGridScreen(
                         )
                         Spacer(modifier = Modifier.height(16.dp))
                         OutlinedButton(
-                            onClick = onChangePathClick,
+                            onClick = onPickApkClick,
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFF38BDF8))
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Pick 32-bit APK")
+                        }
+                        Spacer(modifier = Modifier.height(10.dp))
+                        OutlinedButton(
+                            onClick = onChangePathClick,
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFF94A3B8))
                         ) {
                             Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(8.dp))
@@ -121,7 +132,7 @@ fun EmuxGridScreen(
                 )
             }
 
-            // Gruppo tasti galleggianti in basso a destra: Verifica Aggiornamenti + Cambia Percorso
+            // Gruppo tasti galleggianti in basso a destra: Pick APK + Verifica Aggiornamenti + Cambia Percorso
             Row(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
@@ -129,6 +140,20 @@ fun EmuxGridScreen(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                FloatingActionButton(
+                    onClick = onPickApkClick,
+                    shape = CircleShape,
+                    containerColor = Color(0xFF0284C7),
+                    contentColor = Color.White,
+                    elevation = FloatingActionButtonDefaults.elevation(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Add,
+                        contentDescription = "Pick 32-bit APK",
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+
                 FloatingActionButton(
                     onClick = onCheckUpdatesClick,
                     shape = CircleShape,
@@ -201,39 +226,18 @@ fun GameCoverSquareCard(game: EmuxRom, onClick: () -> Unit) {
                     }
                 }
 
-                // Badge indicatore stato OBB / DATA
-                val hasAssets = game.hasObb || game.hasData
+                // Badge Recompiler
                 Surface(
-                    color = if (hasAssets) Color(0xFF15803D).copy(alpha = 0.9f) else Color(0xFF475569).copy(alpha = 0.85f),
+                    color = Color(0xFF0284C7).copy(alpha = 0.9f),
                     shape = RoundedCornerShape(topStart = 8.dp, bottomEnd = 8.dp),
                     modifier = Modifier.align(Alignment.TopStart)
                 ) {
                     Text(
-                        text = when {
-                            game.hasObb && game.hasData -> "OBB+DATA ✓"
-                            game.hasObb -> "OBB ✓"
-                            game.hasData -> "DATA ✓"
-                            else -> "NO OBB"
-                        },
+                        text = "32→64 APK",
                         color = Color.White,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                    )
-                }
-
-                // Badge orientamento
-                Surface(
-                    color = Color.Black.copy(alpha = 0.7f),
-                    shape = RoundedCornerShape(topEnd = 8.dp, bottomStart = 8.dp),
-                    modifier = Modifier.align(Alignment.TopEnd)
-                ) {
-                    Text(
-                        text = if (game.preferredOrientation == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE) "LANDSCAPE" else "PORTRAIT",
-                        color = Color(0xFF38BDF8),
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
                     )
                 }
             }

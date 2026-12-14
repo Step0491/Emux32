@@ -1,4 +1,4 @@
-package com.emux.translator
+﻿package com.emux.translator
 
 import android.Manifest
 import android.content.Context
@@ -26,13 +26,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
 import com.emux.translator.model.EmuxRom
 import com.emux.translator.model.scanEmuxStorage
-import com.emux.translator.nativebridge.NativeEngine
-import com.emux.translator.ui.game.GamePlayerScreen
+import com.emux.translator.nativebridge.NativeRecompiler
+import com.emux.translator.recompiler.ApkRecompileResult
+import com.emux.translator.recompiler.ApkRecompilerPipeline
 import com.emux.translator.ui.grid.EmuxGridScreen
 import com.emux.translator.ui.log.SystemLogViewerDialog
+import com.emux.translator.ui.recompiler.RecompilerDialog
 import com.emux.translator.ui.theme.EmuxTranslatorTheme
 import com.emux.translator.util.AppUpdater
 import com.emux.translator.util.EmuxLogger
@@ -72,6 +75,55 @@ class MainActivity : ComponentActivity() {
     }
 
     private var onFolderSelectedCallback: ((File) -> Unit)? = null
+    private var onApkPickedCallback: ((File) -> Unit)? = null
+    private var pendingSaveSourceApk: File? = null
+
+    private val saveApkLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/vnd.android.package-archive")
+    ) { uri: Uri? ->
+        val src = pendingSaveSourceApk
+        if (uri != null && src != null && src.exists()) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                try {
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        FileInputStream(src).use { inp -> inp.copyTo(out) }
+                    }
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(this@MainActivity, "64-bit APK saved successfully!", Toast.LENGTH_SHORT).show()
+                    }
+                } catch (e: Exception) {
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(this@MainActivity, "Save failed: ${e.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+    }
+
+    private val pickApkLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                try {
+                    val destDir = resolveEmuxDirectory()?.let { File(it, "apk") } ?: cacheDir
+                    destDir.mkdirs()
+                    val fileName = "input_${System.currentTimeMillis()}.apk"
+                    val destFile = File(destDir, fileName)
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        FileOutputStream(destFile).use { output -> input.copyTo(output) }
+                    }
+                    withContext(Dispatchers.Main) {
+                        onApkPickedCallback?.invoke(destFile)
+                    }
+                } catch (e: Exception) {
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(this@MainActivity, "Failed to import APK: ${e.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -88,30 +140,16 @@ class MainActivity : ComponentActivity() {
             EmuxLogger.initLogFiles(cacheDir, null)
         }
         EmuxLogger.startLogcatCapture(lifecycleScope)
-        EmuxLogger.i("Emux32", "Emux32 avviato su Android SDK ${Build.VERSION.SDK_INT}. Cartella storage: ${emuxDir?.absolutePath ?: "(non ancora selezionata)"}")
-
-        // GESTIONE DELLA CONCORRENZA (DIRETTIVA 1): Inizializzazione asincrona isolata su Dispatchers.IO.
-        // Mai bloccare o eseguire chiamate JNI pesanti all'interno di onCreate() sul Main Thread.
-        lifecycleScope.launch(Dispatchers.IO) {
-            try {
-                if (emuxDir != null) {
-                    NativeEngine.nativeSetStoragePath(emuxDir.absolutePath)
-                }
-                val initialized = NativeEngine.nativeInitEngine(512)
-                if (initialized) {
-                    EmuxLogger.i("Emux32", "Unicorn ARM32 DBT Engine pre-inizializzato con successo (512 MB guest RAM).")
-                } else {
-                    EmuxLogger.w("Emux32", "Pre-inizializzazione Unicorn differita all'avvio del titolo.")
-                }
-            } catch (t: Throwable) {
-                EmuxLogger.e("Emux32", "Eccezione durante pre-inizializzazione JNI asincrona: ${t.message}")
-            }
-        }
+        EmuxLogger.i("Emux32", "Emux32 APK Recompiler (32->64) started on Android SDK ${Build.VERSION.SDK_INT}. NativeRecompiler loaded=${NativeRecompiler.isLoaded}")
 
         setContent {
             EmuxTranslatorTheme {
                 var games by remember { mutableStateOf<List<EmuxRom>>(emptyList()) }
-                var activeGame by remember { mutableStateOf<EmuxRom?>(null) }
+                var selectedRom by remember { mutableStateOf<EmuxRom?>(null) }
+                var isRecompiling by remember { mutableStateOf(false) }
+                var recompileProgress by remember { mutableStateOf(0f) }
+                var recompileStatus by remember { mutableStateOf("") }
+                var recompileResult by remember { mutableStateOf<ApkRecompileResult?>(null) }
                 var showSetupDialog by remember { mutableStateOf(false) }
                 var showLogDialog by remember { mutableStateOf(false) }
                 var showUpdateDialog by remember { mutableStateOf(false) }
@@ -134,11 +172,10 @@ class MainActivity : ComponentActivity() {
                         val obbDir = File(base, "obb")
 
                         ensureDirectoryTreeSafe(base)
-                        NativeEngine.nativeSetStoragePath(base.absolutePath)
 
-                        EmuxLogger.i("Emux32", "Scansione libreria giochi in: ${base.absolutePath}")
+                        EmuxLogger.i("Emux32", "Scanning APKs in: ${base.absolutePath}")
                         val scanned = scanEmuxStorage(this@MainActivity, apkDir, obbDir)
-                        EmuxLogger.i("Emux32", "Scansione completata: trovati ${scanned.size} titoli supportati.")
+                        EmuxLogger.i("Emux32", "Scan complete: found ${scanned.size} APKs.")
 
                         withContext(Dispatchers.Main) {
                             games = scanned
@@ -157,15 +194,6 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Orientamento adattivo dinamico in base al titolo giocato
-                LaunchedEffect(activeGame) {
-                    if (activeGame != null) {
-                        requestedOrientation = activeGame!!.preferredOrientation
-                    } else {
-                        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                    }
-                }
-
                 if (showSetupDialog) {
                     SetupStorageDialog(
                         onChooseFolder = {
@@ -176,7 +204,6 @@ class MainActivity : ComponentActivity() {
                                     .apply()
                                 customRootPath = chosenDir.absolutePath
                                 EmuxLogger.initLogFiles(cacheDir, chosenDir)
-                                NativeEngine.nativeSetStoragePath(chosenDir.absolutePath)
                                 showSetupDialog = false
                                 refreshGames()
                             }
@@ -198,51 +225,92 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
-                if (activeGame != null) {
-                    GamePlayerScreen(
-                        game = activeGame!!,
-                        onExitGame = {
-                            NativeEngine.nativeStopEmulation()
-                            activeGame = null
-                            refreshGames()
-                        },
-                        onShowLogs = {
-                            showLogDialog = true
-                        }
-                    )
-                } else {
-                    EmuxGridScreen(
-                        games = games,
-                        currentPathLabel = currentEmuxDir?.absolutePath ?: "",
-                        onGameClick = { rom ->
-                            activeGame = rom
-                            EmuxLogger.i("Emux32", "Click su titolo: '${rom.title}' (${rom.packageName ?: "senza package"})")
-                            // GESTIONE DELLA CONCORRENZA: Invocazione asincrona isolata su Dispatchers.IO
+                selectedRom?.let { rom ->
+                    RecompilerDialog(
+                        rom = rom,
+                        isRecompiling = isRecompiling,
+                        progress = recompileProgress,
+                        statusText = recompileStatus,
+                        result = recompileResult,
+                        onStartRecompile = {
+                            isRecompiling = true
+                            recompileProgress = 0f
+                            recompileStatus = "Starting recompilation..."
+                            recompileResult = null
                             scope.launch(Dispatchers.IO) {
-                                launchGameAsync(rom)
+                                val outDir = currentEmuxDir?.let { File(it, "output") } ?: File(filesDir, "output")
+                                outDir.mkdirs()
+                                val baseName = rom.apkFile.nameWithoutExtension
+                                val outApk = File(outDir, "${baseName}_arm64.apk")
+                                val res = ApkRecompilerPipeline.recompileApk(
+                                    context = this@MainActivity,
+                                    inputApk = rom.apkFile,
+                                    outputApk = outApk
+                                ) { step, pct ->
+                                    runOnUiThread {
+                                        recompileStatus = step
+                                        recompileProgress = pct
+                                    }
+                                }
+                                withContext(Dispatchers.Main) {
+                                    isRecompiling = false
+                                    recompileResult = res
+                                }
                             }
                         },
-                        onChangePathClick = {
-                            onFolderSelectedCallback = { chosenDir ->
-                                prefs.edit()
-                                    .putBoolean("emux_setup_completed", true)
-                                    .putString("custom_emux_path", chosenDir.absolutePath)
-                                    .apply()
-                                customRootPath = chosenDir.absolutePath
-                                EmuxLogger.initLogFiles(cacheDir, chosenDir)
-                                NativeEngine.nativeSetStoragePath(chosenDir.absolutePath)
-                                refreshGames()
+                        onInstallApk = { apkFile -> installApkFile(apkFile) },
+                        onSaveAsApk = { apkFile ->
+                            pendingSaveSourceApk = apkFile
+                            saveApkLauncher.launch(apkFile.name)
+                        },
+                        onShareApk = { apkFile -> shareApkFile(apkFile) },
+                        onDismiss = {
+                            if (!isRecompiling) {
+                                selectedRom = null
+                                recompileResult = null
                             }
-                            chooseFolderLauncher.launch(null)
-                        },
-                        onShowLogsClick = {
-                            showLogDialog = true
-                        },
-                        onCheckUpdatesClick = {
-                            showUpdateDialog = true
                         }
                     )
                 }
+
+                EmuxGridScreen(
+                    games = games,
+                    currentPathLabel = currentEmuxDir?.absolutePath ?: "",
+                    onGameClick = { rom ->
+                        recompileResult = null
+                        selectedRom = rom
+                    },
+                    onPickApkClick = {
+                        onApkPickedCallback = { pickedFile ->
+                            refreshGames()
+                            recompileResult = null
+                            selectedRom = EmuxRom(
+                                title = pickedFile.nameWithoutExtension,
+                                coverUri = null,
+                                apkFile = pickedFile
+                            )
+                        }
+                        pickApkLauncher.launch(arrayOf("application/vnd.android.package-archive", "*/*"))
+                    },
+                    onChangePathClick = {
+                        onFolderSelectedCallback = { chosenDir ->
+                            prefs.edit()
+                                .putBoolean("emux_setup_completed", true)
+                                .putString("custom_emux_path", chosenDir.absolutePath)
+                                .apply()
+                            customRootPath = chosenDir.absolutePath
+                            EmuxLogger.initLogFiles(cacheDir, chosenDir)
+                            refreshGames()
+                        }
+                        chooseFolderLauncher.launch(null)
+                    },
+                    onShowLogsClick = {
+                        showLogDialog = true
+                    },
+                    onCheckUpdatesClick = {
+                        showUpdateDialog = true
+                    }
+                )
             }
         }
     }
@@ -349,476 +417,33 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /**
-     * Esecuzione completa e rigorosa in 5 fasi con log di sistema per ogni step diagnostico.
-     */
-    private suspend fun launchGameAsync(rom: EmuxRom) = withContext(Dispatchers.IO) {
+    private fun installApkFile(apkFile: File) {
         try {
-            // ==========================================
-            // FASE 1: Rilevamento e Validazione APK
-            // ==========================================
-            EmuxLogger.i("Emux32", "========== AVVIO GIOCO: ${rom.title} ==========")
-            EmuxLogger.i("Emux32", "[FASE 1/5] Validazione file APK...")
-            val apkFile = rom.apkFile
-            if (!apkFile.exists()) {
-                EmuxLogger.e("Emux32", "[FASE 1/5] ERRORE FATALE: File APK inesistente: ${apkFile.absolutePath}")
-                withContext(Dispatchers.Main) {
-                    Toast.makeText(this@MainActivity, "File APK non trovato: ${apkFile.name}", Toast.LENGTH_SHORT).show()
-                }
-                return@withContext
+            val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", apkFile)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-
-            EmuxLogger.i("Emux32", "[FASE 1/5] APK valido: ${apkFile.name} (${apkFile.length()} byte, path: ${apkFile.absolutePath})")
-            val pkg = rom.packageName ?: "com.game.legacy"
-            EmuxLogger.i("Emux32", "[FASE 1/5] Package Name target: $pkg")
-
-            // ==========================================
-            // FASE 2: Verifica, Decompressione e Linking File OBB / Cache
-            // ==========================================
-            EmuxLogger.i("Emux32", "[FASE 2/5] Verifica file OBB e archivi cache associati...")
-            val baseStorage = resolveEmuxDirectory()
-            if (baseStorage == null) {
-                EmuxLogger.e("Emux32", "[FASE 2/5] ERRORE: Nessuna cartella Emux32 selezionata.")
-                withContext(Dispatchers.Main) {
-                    Toast.makeText(this@MainActivity, "Seleziona prima la cartella Emux32", Toast.LENGTH_LONG).show()
-                }
-                return@withContext
-            }
-            val primaryObbDir = File(filesDir, "obb/$pkg")
-            if (!primaryObbDir.exists()) primaryObbDir.mkdirs()
-
-            val guestDataDir = File(filesDir, "guest_data/$pkg")
-            val guestCacheDir = File(guestDataDir, "cache")
-            val guestGluDir = File(guestDataDir, "sdcard/glu")
-            val guestGluGladiatorDir = File(guestDataDir, "sdcard/glu/gladiator")
-            if (!guestDataDir.exists()) guestDataDir.mkdirs()
-            if (!guestCacheDir.exists()) guestCacheDir.mkdirs()
-            if (!guestGluDir.exists()) guestGluDir.mkdirs()
-            if (!guestGluGladiatorDir.exists()) guestGluGladiatorDir.mkdirs()
-
-            val obbList = rom.obbFiles
-            val activeObbFiles = mutableListOf<File>()
-
-            for (cand in obbList) {
-                val cName = cand.name.lowercase()
-                if (cName.endsWith(".zip") || cName.endsWith(".cache")) {
-                    EmuxLogger.i("Emux32", "[FASE 2/5] Rilevato archivio compresso cache: ${cand.name} (${cand.length()} byte)")
-                    val extractedFromZip = unpackCacheArchiveIfNeeded(cand, pkg, primaryObbDir, guestDataDir, baseStorage)
-                    activeObbFiles.addAll(extractedFromZip)
-                } else if (cName.endsWith(".obb")) {
-                    activeObbFiles.add(cand)
-                }
-            }
-
-            // Ricerca OBB già estratti nella cartella di destinazione
-            primaryObbDir.listFiles { f -> f.isFile && f.name.lowercase().endsWith(".obb") }?.forEach {
-                if (!activeObbFiles.contains(it)) activeObbFiles.add(it)
-            }
-
-            if (activeObbFiles.isEmpty()) {
-                EmuxLogger.i("Emux32", "[FASE 2/5] Nessun file OBB aggiuntivo richiesto o presente per questo titolo.")
-            } else {
-                EmuxLogger.i("Emux32", "[FASE 2/5] Trovati ${activeObbFiles.size} file OBB operativi:")
-                for (obb in activeObbFiles) {
-                    EmuxLogger.i("Emux32", "   -> OBB attivo: ${obb.name} (${obb.length()} byte)")
-                }
-
-                // Percorsi target multipli per massima compatibilità con Scoped Storage
-                val targetDirs = listOf(
-                    File(Environment.getExternalStorageDirectory(), "Android/obb/$pkg"),
-                    File(baseStorage, "obb/$pkg"),
-                    File(getExternalFilesDir(null)?.parentFile?.parentFile, "obb/$pkg"),
-                    primaryObbDir
-                )
-
-                for (targetDir in targetDirs) {
-                    try { if (!targetDir.exists()) targetDir.mkdirs() } catch (_: Exception) {}
-                    if (targetDir.exists() && targetDir.canWrite()) {
-                        for (obbFile in activeObbFiles) {
-                            val targetObb = File(targetDir, obbFile.name)
-                            if (!targetObb.exists() || targetObb.length() != obbFile.length()) {
-                                try {
-                                    android.system.Os.symlink(obbFile.absolutePath, targetObb.absolutePath)
-                                    EmuxLogger.i("Emux32", "[FASE 2/5] Symlink OBB creato con successo: ${targetObb.absolutePath}")
-                                } catch (e: Exception) {
-                                    try {
-                                        FileInputStream(obbFile).use { input ->
-                                            FileOutputStream(targetObb).use { output ->
-                                                input.copyTo(output)
-                                            }
-                                        }
-                                        EmuxLogger.i("Emux32", "[FASE 2/5] OBB collegato tramite copia: ${targetObb.absolutePath} (${targetObb.length()} byte)")
-                                    } catch (copyErr: Exception) {
-                                        EmuxLogger.w("Emux32", "[FASE 2/5] Impossibile scrivere OBB in ${targetDir.absolutePath}: ${copyErr.message}")
-                                    }
-                                }
-                            } else {
-                                EmuxLogger.i("Emux32", "[FASE 2/5] OBB già presente e verificato in: ${targetObb.absolutePath}")
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Linking cartelle Dati / Cache di gioco (strettamente dalla cartella Emux32 selezionata)
-            val candidateSourceDataDirs = listOfNotNull(
-                rom.dataDir,
-                File(baseStorage, "obb/$pkg"),
-                File(baseStorage, "data/$pkg"),
-                File(baseStorage, "obb/com.glu.gladiator"),
-                File(baseStorage, "data/com.glu.gladiator")
-            ).distinctBy { it.absolutePath }
-
-            for (srcDir in candidateSourceDataDirs) {
-                if (srcDir.exists() && srcDir.isDirectory) {
-                    val subItems = srcDir.listFiles()
-                    if (subItems != null && subItems.any { it.isDirectory || !it.name.endsWith(".obb", ignoreCase = true) }) {
-                        EmuxLogger.i("Emux32", "[FASE 2/5] Cartella dati/cache rilevata in: ${srcDir.absolutePath} (${subItems.size} elementi)")
-                        for (item in subItems) {
-                            try {
-                                val t1 = File(guestDataDir, item.name)
-                                val t2 = File(guestCacheDir, item.name)
-                                val t3 = File(guestGluDir, item.name)
-                                val t4 = File(guestGluGladiatorDir, item.name)
-                                if (!t1.exists()) {
-                                    try { android.system.Os.symlink(item.absolutePath, t1.absolutePath) } catch (_: Exception) {}
-                                }
-                                if (!t2.exists()) {
-                                    try { android.system.Os.symlink(item.absolutePath, t2.absolutePath) } catch (_: Exception) {}
-                                }
-                                if (!t3.exists()) {
-                                    try { android.system.Os.symlink(item.absolutePath, t3.absolutePath) } catch (_: Exception) {}
-                                }
-                                if (!t4.exists()) {
-                                    try { android.system.Os.symlink(item.absolutePath, t4.absolutePath) } catch (_: Exception) {}
-                                }
-                            } catch (_: Exception) {}
-                        }
-                    }
-                }
-            }
-
-            // ==========================================
-            // FASE 3: Estrazione Librerie Native ARM32 (.so)
-            // ==========================================
-            EmuxLogger.i("Emux32", "[FASE 3/5] Analisi APK ed estrazione librerie native ARM32 (armeabi-v7a / armeabi)...")
-            val zip = java.util.zip.ZipFile(apkFile)
-            val allEntries = zip.entries().toList()
-            val extractedSos = mutableListOf<File>()
-
-            // Raccoglie tutti i binari nativi .so con priorità ottimale ad armeabi-v7a
-            val soEntriesByName = mutableMapOf<String, java.util.zip.ZipEntry>()
-            for (entry in allEntries) {
-                if (entry.isDirectory || !entry.name.endsWith(".so")) continue
-                val soName = File(entry.name).name
-                if (entry.name.startsWith("lib/armeabi-v7a/")) {
-                    soEntriesByName[soName] = entry
-                } else if (entry.name.startsWith("lib/armeabi/") && !soEntriesByName.containsKey(soName)) {
-                    soEntriesByName[soName] = entry
-                } else if (entry.name.startsWith("lib/") && !soEntriesByName.containsKey(soName)) {
-                    soEntriesByName[soName] = entry
-                }
-            }
-
-            val assetsTargetDir = File(cacheDir, "assets")
-            if (!assetsTargetDir.exists()) assetsTargetDir.mkdirs()
-            val filesAssetsDir = File(filesDir, "assets")
-            if (!filesAssetsDir.exists()) filesAssetsDir.mkdirs()
-
-            for ((soName, entry) in soEntriesByName) {
-                val outFile = File(cacheDir, soName)
-                if (outFile.exists()) {
-                    outFile.delete()
-                }
-                zip.getInputStream(entry).use { inStream ->
-                    outFile.outputStream().use { outStream -> inStream.copyTo(outStream) }
-                }
-                if (outFile.length() > 0) {
-                    extractedSos.add(outFile)
-                    EmuxLogger.i("Emux32", "   -> Estratta libreria ARM32 (${entry.name}): $soName (${outFile.length()} byte)")
-                }
-            }
-
-            var extractedAssetsCount = 0
-            for (entry in allEntries) {
-                if (entry.name.startsWith("assets/") && !entry.isDirectory) {
-                    val relPath = entry.name.substring("assets/".length)
-                    val targetInCache = File(assetsTargetDir, relPath)
-                    targetInCache.parentFile?.mkdirs()
-                    if (!targetInCache.exists() || targetInCache.length() != entry.size) {
-                        zip.getInputStream(entry).use { inStream ->
-                            targetInCache.outputStream().use { outStream -> inStream.copyTo(outStream) }
-                        }
-                    }
-                    val targetInFiles = File(filesAssetsDir, relPath)
-                    targetInFiles.parentFile?.mkdirs()
-                    if (!targetInFiles.exists() || targetInFiles.length() != entry.size) {
-                        try {
-                            targetInCache.copyTo(targetInFiles, overwrite = true)
-                        } catch (_: Exception) {}
-                    }
-                    val targetInPkg = File(File(filesDir, "assets/$pkg"), relPath)
-                    targetInPkg.parentFile?.mkdirs()
-                    if (!targetInPkg.exists() || targetInPkg.length() != entry.size) {
-                        try {
-                            targetInCache.copyTo(targetInPkg, overwrite = true)
-                        } catch (_: Exception) {}
-                    }
-                    extractedAssetsCount++
-                }
-            }
-            if (extractedAssetsCount > 0) {
-                EmuxLogger.i("Emux32", "   -> Estratti $extractedAssetsCount asset di gioco in cache/assets e files/assets/$pkg")
-            }
-            zip.close()
-
-            if (extractedSos.isEmpty()) {
-                EmuxLogger.e("Emux32", "[FASE 3/5] ERRORE: Nessun binario nativo ARM32 (armeabi-v7a/armeabi) trovato nell'APK.")
-                withContext(Dispatchers.Main) {
-                    Toast.makeText(this@MainActivity, "Nessuna libreria ARM32 trovata nell'APK", Toast.LENGTH_LONG).show()
-                }
-                return@withContext
-            }
-
-            // Selezione della libreria principale del gioco:
-            // 1) Blood & Glory e titoli Glu Mobile usano 'libg.so'
-            // 2) Titoli Unity/Unreal Engine: 'libunity.so' contiene il motore primario di gioco e rendering.
-            //    libmain.so è solo il bridge JNI (spesso di pochi KB); preferiamo sempre il core pesante.
-            var mainSo: File? = extractedSos.firstOrNull { file ->
-                val name = file.name.lowercase()
-                name == "libg.so" || name == "libunity.so" || name == "libgame.so" ||
-                name.contains("blood") || name.contains("glory")
-            }
-
-            if (mainSo == null) {
-                mainSo = extractedSos.firstOrNull { file ->
-                    val name = file.name.lowercase()
-                    name == "libmain.so"
-                }
-            }
-
-            if (mainSo == null) {
-                mainSo = extractedSos.firstOrNull { file ->
-                    val name = file.name.lowercase()
-                    !name.contains("stl") && !name.contains("shared") && !name.contains("c++")
-                }
-            }
-
-            if (mainSo == null) {
-                mainSo = extractedSos.first()
-            }
-
-            EmuxLogger.i("Emux32", "[FASE 3/5] Libreria principale selezionata per l'esecuzione: ${mainSo.name} (${mainSo.length()} byte)")
-
-            // ==========================================
-            // FASE 4: Setup Motore Nativo DBT Unicorn & Self-Test
-            // ==========================================
-            EmuxLogger.i("Emux32", "[FASE 4/5] Esecuzione Architectural Self-Test DBT ARM32 -> AArch64...")
-            val testReport = NativeEngine.nativeRunSelfTest()
-            EmuxLogger.i("Emux32", testReport)
-
-            EmuxLogger.i("Emux32", "[FASE 4/5] Configurazione e avvio Unicorn ARM32 DBT Engine...")
-            NativeEngine.nativeSetStoragePath(baseStorage.absolutePath)
-            val engineReady = NativeEngine.nativeInitEngine(512)
-            if (!engineReady) {
-                EmuxLogger.e("Emux32", "[FASE 4/5] Inizializzazione motore nativo fallita!")
-                return@withContext
-            }
-            NativeEngine.nativeSetGameContext(
-                pkg,
-                apkFile.absolutePath,
-                primaryObbDir.absolutePath,
-                cacheDir.absolutePath,
-                filesDir.absolutePath
-            )
-
-            // Inizializzazione DexClassLoader per esecuzione reale bytecode Java (.dex)
-            try {
-                val dexOptDir = File(cacheDir, "dex_opt")
-                if (!dexOptDir.exists()) dexOptDir.mkdirs()
-                val safeDexFile = File(cacheDir, "game_dex/${apkFile.name}")
-                safeDexFile.parentFile?.mkdirs()
-                if (!safeDexFile.exists() || safeDexFile.length() != apkFile.length()) {
-                    apkFile.copyTo(safeDexFile, overwrite = true)
-                }
-                safeDexFile.setReadOnly() // Obbligatorio per Android 14+ ART (SDK 34-36)
-                val gameClassLoader = dalvik.system.DexClassLoader(
-                    safeDexFile.absolutePath,
-                    dexOptDir.absolutePath,
-                    cacheDir.absolutePath,
-                    classLoader
-                )
-                NativeEngine.nativeSetGameClassLoader(gameClassLoader)
-                EmuxLogger.i("Emux32", "[FASE 4/5] DexClassLoader host inizializzato per ${apkFile.name} (Bridge Java/ART attivo)")
-            } catch (t: Throwable) {
-                EmuxLogger.w("Emux32", "[FASE 4/5] Fallback su ClassLoader di sistema: ${t.message}")
-                NativeEngine.nativeSetGameClassLoader(classLoader)
-            }
-            NativeEngine.nativeConfigurePerformance(60, enableFhd = true, throttleGuard = true)
-            EmuxLogger.i("Emux32", "[FASE 4/5] Motore DBT configurato: 60 FPS Lock, Buffer FHD 1080p, Throttle Guard attivo.")
-
-            // ==========================================
-            // FASE 5: Caricamento ELF ed Esecuzione Guest
-            // ==========================================
-            // Ordiniamo tutte le librerie native estratte secondo le dipendenze ELF corrette:
-            // 1. Runtime di base C++ (libc++_shared, libgnustl, stlport)
-            // 2. Audio & Middleware (fmod, sound, audio, openal)
-            // 3. Scripting Engine (mono)
-            // 4. Motore primario di gioco (libunity.so, libg.so, libcocos2d.so, libgodot.so)
-            // 5. Entry point JNI Android (libmain.so)
-            // 6. Altre librerie di supporto
-            fun getLibraryPriority(file: File): Int {
-                val name = file.name.lowercase()
-                return when {
-                    name.contains("stl") || name.contains("c++") || name.contains("shared") -> 10
-                    name.contains("fmod") || name.contains("sound") || name.contains("audio") || name.contains("openal") -> 20
-                    name.contains("mono") -> 30
-                    name.contains("gdvoucher") -> 35
-                    name == "libunity.so" || name == "libg.so" || name == "libgame.so" || name.contains("blood") || name.contains("glory") -> 40
-                    name == "libmain.so" -> 50
-                    else -> 60
-                }
-            }
-
-            val sortedSos = extractedSos.sortedBy { getLibraryPriority(it) }
-
-            // Carica tutte le librerie nell'ordine ottimale di risoluzione dei simboli
-            var allLoaded = true
-            for (soFile in sortedSos) {
-                EmuxLogger.i("Emux32", "[FASE 5/5] Caricamento ELF binario: ${soFile.name} (${soFile.length()} byte)...")
-                val loaded = NativeEngine.nativeLoadElfLibrary(soFile.absolutePath)
-                if (!loaded) {
-                    EmuxLogger.w("Emux32", "[FASE 5/5] Avviso: Caricamento parziale per ${soFile.name}")
-                    allLoaded = false
-                }
-            }
-
-            EmuxLogger.i("Emux32", "[FASE 5/5] Tutte le librerie ELF caricate e rilocate. Avvio uc_emu_start su thread isolato Dispatchers.IO...")
-            val success = NativeEngine.startEmulationNative()
-            if (success) {
-                EmuxLogger.i("Emux32", "[FASE 5/5] Esecuzione guest completata regolarmente.")
-            } else {
-                EmuxLogger.w("Emux32", "[FASE 5/5] startEmulationNative ha terminato il ciclo.")
-            }
-        } catch (e: Throwable) {
-            EmuxLogger.e("Emux32", "Eccezione critica durante il lancio del gioco: ${e.message}", e)
-            withContext(Dispatchers.Main) {
-                Toast.makeText(this@MainActivity, "Errore avvio gioco: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
-            }
+            startActivity(intent)
+        } catch (e: Exception) {
+            EmuxLogger.e("Emux32", "Failed to launch APK installer: ${e.message}")
+            Toast.makeText(this, "Install error: ${e.message}", Toast.LENGTH_LONG).show()
         }
     }
 
-    /**
-     * Decomprime archivi ZIP/Cache terze parti (es: 01319-cache-BLOOD-GLORY-powervr.zip, 10752-ADVENTURE-CARD-GAME-V1-11-0-cahce1.zip)
-     * e posiziona automaticamente i file OBB e la cartella dati Glu/Unity.
-     */
-    private fun unpackCacheArchiveIfNeeded(
-        zipFile: File,
-        pkg: String,
-        primaryObbDir: File,
-        guestDataDir: File,
-        baseStorage: File
-    ): List<File> {
-        val extractedObbs = mutableListOf<File>()
-        val safeName = zipFile.name.replace("[^a-zA-Z0-9]".toRegex(), "_")
-        val markerFile = File(primaryObbDir, ".extracted_${safeName}_${zipFile.length()}")
-        if (markerFile.exists()) {
-            EmuxLogger.i("Emux32", "[FASE 2/5] Cache '${zipFile.name}' già estratta in precedenza. Skip decompressione.")
-            primaryObbDir.listFiles { f -> f.isFile && f.name.lowercase().endsWith(".obb") }?.forEach {
-                extractedObbs.add(it)
-            }
-            return extractedObbs
-        }
-
-        EmuxLogger.i("Emux32", "[FASE 2/5] Avvio decompressione archivio cache '${zipFile.name}' (${zipFile.length()} byte)...")
+    private fun shareApkFile(apkFile: File) {
         try {
-            java.util.zip.ZipFile(zipFile).use { zf ->
-                val entries = zf.entries()
-                val buffer = ByteArray(65536)
-                while (entries.hasMoreElements()) {
-                    val entry = entries.nextElement()
-                    val ename = entry.name.replace('\\', '/')
-                    if (entry.isDirectory) continue
-
-                    val lowerName = ename.lowercase()
-                    if (lowerName.endsWith(".obb")) {
-                        // File OBB standard
-                        val fileName = File(ename).name
-                        val targetObb = File(primaryObbDir, fileName)
-                        targetObb.parentFile?.mkdirs()
-                        zf.getInputStream(entry).use { input ->
-                            FileOutputStream(targetObb).use { output ->
-                                var bytesRead: Int
-                                while (input.read(buffer).also { bytesRead = it } != -1) {
-                                    output.write(buffer, 0, bytesRead)
-                                }
-                            }
-                        }
-                        extractedObbs.add(targetObb)
-                        EmuxLogger.i("Emux32", "   -> Estratto file OBB: ${targetObb.name} (${targetObb.length()} byte)")
-                    } else if (lowerName.contains("glu/") || lowerName.contains("gladiator")) {
-                        // Struttura Glu Mobile legacy (Blood & Glory 2011)
-                        val relGlu = if (lowerName.contains("glu/")) ename.substring(lowerName.indexOf("glu/")) else "glu/gladiator/${File(ename).name}"
-                        val targetGlu1 = File(guestDataDir, "sdcard/$relGlu")
-                        val targetGlu2 = File(guestDataDir, relGlu)
-                        val targetGlu3 = File(baseStorage, "data/$pkg/$relGlu")
-                        targetGlu1.parentFile?.mkdirs()
-                        targetGlu2.parentFile?.mkdirs()
-                        targetGlu3.parentFile?.mkdirs()
-                        zf.getInputStream(entry).use { input ->
-                            FileOutputStream(targetGlu1).use { output ->
-                                var bytesRead: Int
-                                while (input.read(buffer).also { bytesRead = it } != -1) {
-                                    output.write(buffer, 0, bytesRead)
-                                }
-                            }
-                        }
-                        try { targetGlu1.copyTo(targetGlu2, overwrite = true) } catch (_: Throwable) {}
-                        try { targetGlu1.copyTo(targetGlu3, overwrite = true) } catch (_: Throwable) {}
-                    } else if (lowerName.contains("android/data/")) {
-                        val relData = ename.substring(lowerName.indexOf("android/data/") + 13)
-                        val afterPkg = if (relData.contains("/")) relData.substring(relData.indexOf('/') + 1) else relData
-                        val targetData = File(guestDataDir, afterPkg)
-                        targetData.parentFile?.mkdirs()
-                        zf.getInputStream(entry).use { input ->
-                            FileOutputStream(targetData).use { output ->
-                                var bytesRead: Int
-                                while (input.read(buffer).also { bytesRead = it } != -1) {
-                                    output.write(buffer, 0, bytesRead)
-                                }
-                            }
-                        }
-                    } else {
-                        // Altri asset e file di configurazione
-                        val targetData = File(guestDataDir, ename)
-                        targetData.parentFile?.mkdirs()
-                        zf.getInputStream(entry).use { input ->
-                            FileOutputStream(targetData).use { output ->
-                                var bytesRead: Int
-                                while (input.read(buffer).also { bytesRead = it } != -1) {
-                                    output.write(buffer, 0, bytesRead)
-                                }
-                            }
-                        }
-                    }
-                }
+            val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", apkFile)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/vnd.android.package-archive"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            markerFile.createNewFile()
-            EmuxLogger.i("Emux32", "[FASE 2/5] Decompressione cache '${zipFile.name}' completata con successo.")
-        } catch (e: Throwable) {
-            EmuxLogger.e("Emux32", "[FASE 2/5] Errore durante la decompressione di ${zipFile.name}: ${e.message}", e)
+            startActivity(Intent.createChooser(intent, "Share 64-bit APK"))
+        } catch (e: Exception) {
+            EmuxLogger.e("Emux32", "Failed to share APK: ${e.message}")
+            Toast.makeText(this, "Share error: ${e.message}", Toast.LENGTH_LONG).show()
         }
-
-        primaryObbDir.listFiles { f -> f.isFile && f.name.lowercase().endsWith(".obb") }?.forEach {
-            if (!extractedObbs.contains(it)) extractedObbs.add(it)
-        }
-        return extractedObbs
-    }
-
-    override fun onDestroy() {
-        super.onDestroy()
-        EmuxLogger.i("Emux32", "MainActivity distrutta. Rilascio risorse motore nativo.")
-        NativeEngine.nativeReleaseEngine()
     }
 }
 
@@ -843,7 +468,7 @@ fun SetupStorageDialog(
                 )
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "Emux32 non crea cartelle predefinite e leggerà i file di gioco esclusivamente dalla cartella selezionata.",
+                    text = "Emux32 non crea cartelle predefinite e leggerÃ  i file di gioco esclusivamente dalla cartella selezionata.",
                     fontSize = 12.sp,
                     color = Color.Gray
                 )

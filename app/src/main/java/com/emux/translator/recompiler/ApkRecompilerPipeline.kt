@@ -1,0 +1,296 @@
+package com.emux.translator.recompiler
+
+import android.content.Context
+import com.emux.translator.nativebridge.NativeRecompiler
+import com.emux.translator.nativebridge.RecompileSoStats
+import com.emux.translator.util.EmuxLogger
+import java.io.BufferedOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.util.zip.CRC32
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
+
+data class ApkAbiReport(
+    val hasArmeabiV7a: Boolean,
+    val hasArmeabi: Boolean,
+    val hasArm64V8a: Boolean,
+    val arm32Libraries: List<String>,
+    val arm64Libraries: List<String>,
+    val detectedEngine: String = "Native C/C++",
+    val hasMonoJit: Boolean = false,
+    val warnings: List<String> = emptyList()
+) {
+    val needsRecompile: Boolean
+        get() = !hasArm64V8a && (hasArmeabiV7a || hasArmeabi)
+}
+
+data class ApkRecompileResult(
+    val success: Boolean,
+    val outputApk: File? = null,
+    val recompiledLibs: List<Pair<String, RecompileSoStats>> = emptyList(),
+    val errorMessage: String? = null
+)
+
+object ApkRecompilerPipeline {
+    private const val TAG = "ApkRecompiler"
+
+    fun inspectApk(apkFile: File): ApkAbiReport {
+        val arm32 = mutableListOf<String>()
+        val arm64 = mutableListOf<String>()
+        var hasV7a = false
+        var hasArm = false
+        var hasV8a = false
+        var hasUnity = false
+        var hasMono = false
+        var hasIl2Cpp = false
+        var hasManagedDlls = false
+        var hasUe4 = false
+
+        ZipFile(apkFile).use { zip ->
+            val entries = zip.entries()
+            while (entries.hasMoreElements()) {
+                val entry = entries.nextElement()
+                val name = entry.name
+                if (entry.isDirectory) continue
+                if (name.startsWith("assets/bin/Data/Managed/") && name.endsWith(".dll")) {
+                    hasManagedDlls = true
+                }
+                if (!name.endsWith(".so")) continue
+                val libBase = name.substringAfterLast('/')
+                when (libBase) {
+                    "libunity.so" -> hasUnity = true
+                    "libmono.so", "libmonobdwgc-2.0.so" -> hasMono = true
+                    "libil2cpp.so" -> hasIl2Cpp = true
+                    "libUE4.so" -> hasUe4 = true
+                }
+                when {
+                    name.startsWith("lib/armeabi-v7a/") -> {
+                        hasV7a = true
+                        arm32.add(libBase)
+                    }
+                    name.startsWith("lib/armeabi/") -> {
+                        hasArm = true
+                        arm32.add(libBase)
+                    }
+                    name.startsWith("lib/arm64-v8a/") -> {
+                        hasV8a = true
+                        arm64.add(libBase)
+                    }
+                }
+            }
+        }
+        val engine = when {
+            hasUnity && hasIl2Cpp -> "Unity (IL2CPP)"
+            hasUnity && (hasMono || hasManagedDlls) -> "Unity (Mono JIT)"
+            hasUnity -> "Unity Engine"
+            hasUe4 -> "Unreal Engine 4"
+            else -> "Native C/C++"
+        }
+        val warnings = mutableListOf<String>()
+        if (hasMono || hasManagedDlls) {
+            warnings.add("Mono JIT detected (libmono.so + Managed/*.dll). For best results, place a matching arm64-v8a libmono.so in Emux32/shims/arm64-v8a/.")
+        }
+        return ApkAbiReport(
+            hasArmeabiV7a = hasV7a,
+            hasArmeabi = hasArm,
+            hasArm64V8a = hasV8a,
+            arm32Libraries = arm32.distinct(),
+            arm64Libraries = arm64.distinct(),
+            detectedEngine = engine,
+            hasMonoJit = hasMono || hasManagedDlls,
+            warnings = warnings
+        )
+    }
+
+    fun recompileApk(
+        context: Context,
+        inputApk: File,
+        outputApk: File,
+        onProgress: (step: String, progress: Float) -> Unit
+    ): ApkRecompileResult {
+        val workDir = File(context.cacheDir, "recompiler_work_${System.currentTimeMillis()}")
+        workDir.mkdirs()
+
+        val unsignedApk = File(workDir, "unsigned.apk")
+        val recompiledStats = mutableListOf<Pair<String, RecompileSoStats>>()
+
+        try {
+            onProgress("Inspecting 32-bit APK structure...", 0.05f)
+            val report = inspectApk(inputApk)
+            if (!report.hasArmeabiV7a && !report.hasArmeabi) {
+                return ApkRecompileResult(
+                    success = false,
+                    errorMessage = if (report.hasArm64V8a) {
+                        "This APK already contains native arm64-v8a libraries."
+                    } else {
+                        "No 32-bit ARM native libraries (armeabi-v7a / armeabi) found in APK."
+                    }
+                )
+            }
+
+            val sourceAbiPrefix = if (report.hasArmeabiV7a) "lib/armeabi-v7a/" else "lib/armeabi/"
+            val soTempInDir = File(workDir, "in_so").apply { mkdirs() }
+            val soTempOutDir = File(workDir, "out_so").apply { mkdirs() }
+
+            // Extract and recompile all 32-bit .so files
+            val recompiledFiles = mutableMapOf<String, File>()
+            ZipFile(inputApk).use { zip ->
+                val targetEntries = zip.entries().asSequence()
+                    .filter { !it.isDirectory && it.name.startsWith(sourceAbiPrefix) && it.name.endsWith(".so") }
+                    .toList()
+
+                val totalLibs = targetEntries.size.coerceAtLeast(1)
+                val customShimDir = outputApk.parentFile?.parentFile?.let { File(it, "shims/arm64-v8a") }
+                targetEntries.forEachIndexed { idx, entry ->
+                    val libName = entry.name.substringAfterLast('/')
+                    val pct = 0.10f + (idx.toFloat() / totalLibs) * 0.55f
+
+                    val customOverride = customShimDir?.let { File(it, libName) }?.takeIf { it.exists() && it.isFile }
+                    if (customOverride != null) {
+                        onProgress("Using native arm64-v8a override for $libName...", pct)
+                        EmuxLogger.i(TAG, "Using custom arm64-v8a override: ${customOverride.absolutePath}")
+                        recompiledFiles["lib/arm64-v8a/$libName"] = customOverride
+                        recompiledStats.add(libName to RecompileSoStats(success = true))
+                        return@forEachIndexed
+                    }
+
+                    onProgress("Recompiling $libName (ARM32 -> AArch64)...", pct)
+                    EmuxLogger.i(TAG, "Recompiling $libName...")
+
+                    val inSo = File(soTempInDir, libName)
+                    val outSo = File(soTempOutDir, libName)
+                    zip.getInputStream(entry).use { input ->
+                        FileOutputStream(inSo).use { output -> input.copyTo(output) }
+                    }
+
+                    val stats = NativeRecompiler.recompileSharedLibrary(inSo.absolutePath, outSo.absolutePath)
+                    recompiledStats.add(libName to stats)
+                    if (!stats.success || !outSo.exists()) {
+                        return ApkRecompileResult(
+                            success = false,
+                            recompiledLibs = recompiledStats,
+                            errorMessage = "Failed to recompile $libName: ${stats.errorMessage}"
+                        )
+                    }
+                    EmuxLogger.i(
+                        TAG,
+                        "$libName -> AArch64 OK (decoded=${stats.decodedInsns}, translated=${stats.translatedInsns}, exports=${stats.exportedFunctions})"
+                    )
+                    recompiledFiles["lib/arm64-v8a/$libName"] = outSo
+                }
+
+                // Inject libemux_shim.so from our own arm64-v8a nativeLibraryDir
+                val shimFile = File(context.applicationInfo.nativeLibraryDir, "libemux_shim.so")
+                if (shimFile.exists()) {
+                    recompiledFiles["lib/arm64-v8a/libemux_shim.so"] = shimFile
+                } else {
+                    EmuxLogger.w(TAG, "libemux_shim.so not found in ${context.applicationInfo.nativeLibraryDir}")
+                }
+
+                onProgress("Repackaging & aligning 64-bit APK...", 0.72f)
+                ZipOutputStream(BufferedOutputStream(FileOutputStream(unsignedApk))).use { zos ->
+                    var currentOffset = 0L
+
+                    // Copy non-native, non-signature entries
+                    val allEntries = zip.entries().asSequence().toList()
+                    for (entry in allEntries) {
+                        val name = entry.name
+                        if (entry.isDirectory) continue
+                        if (isSignatureEntry(name)) continue
+                        if (name.startsWith("lib/armeabi-v7a/") ||
+                            name.startsWith("lib/armeabi/") ||
+                            name.startsWith("lib/x86/") ||
+                            name.startsWith("lib/x86_64/") ||
+                            name.startsWith("lib/arm64-v8a/")
+                        ) {
+                            continue
+                        }
+
+                        val bytes = zip.getInputStream(entry).use { it.readBytes() }
+                        if (name == "resources.arsc") {
+                            currentOffset = writeStoredAligned(zos, name, bytes, 4, currentOffset)
+                        } else {
+                            val outEntry = ZipEntry(name).apply {
+                                method = ZipEntry.DEFLATED
+                            }
+                            zos.putNextEntry(outEntry)
+                            zos.write(bytes)
+                            zos.closeEntry()
+                            // Approximate offset tracking; ZipOutputStream writes compressed size
+                            currentOffset += 30L + name.toByteArray(Charsets.UTF_8).size + bytes.size
+                        }
+                    }
+
+                    // Write all recompiled arm64-v8a .so files + libemux_shim.so as STORED
+                    for ((entryName, file) in recompiledFiles) {
+                        val bytes = FileInputStream(file).use { it.readBytes() }
+                        currentOffset = writeStoredAligned(zos, entryName, bytes, 4096, currentOffset)
+                    }
+                }
+            }
+
+            onProgress("Signing 64-bit APK (v1/v2/v3)...", 0.88f)
+            outputApk.parentFile?.mkdirs()
+            if (outputApk.exists()) outputApk.delete()
+            ApkSignerHelper.signApk(context, unsignedApk, outputApk, minSdkVersion = 24)
+
+            onProgress("Recompilation complete!", 1.0f)
+            EmuxLogger.i(TAG, "Generated signed 64-bit APK: ${outputApk.absolutePath}")
+            return ApkRecompileResult(
+                success = true,
+                outputApk = outputApk,
+                recompiledLibs = recompiledStats
+            )
+        } catch (t: Throwable) {
+            EmuxLogger.e(TAG, "APK recompilation failed: ${t.message}")
+            return ApkRecompileResult(
+                success = false,
+                recompiledLibs = recompiledStats,
+                errorMessage = t.message ?: "Unknown error during APK recompilation"
+            )
+        } finally {
+            workDir.deleteRecursively()
+        }
+    }
+
+    private fun isSignatureEntry(name: String): Boolean {
+        if (!name.startsWith("META-INF/")) return false
+        val upper = name.uppercase()
+        return upper == "META-INF/MANIFEST.MF" ||
+            upper.endsWith(".SF") ||
+            upper.endsWith(".RSA") ||
+            upper.endsWith(".DSA") ||
+            upper.endsWith(".EC")
+    }
+
+    private fun writeStoredAligned(
+        zos: ZipOutputStream,
+        entryName: String,
+        data: ByteArray,
+        alignment: Int,
+        approxOffset: Long
+    ): Long {
+        val crc = CRC32().apply { update(data) }.value
+        val nameBytes = entryName.toByteArray(Charsets.UTF_8)
+        val headerSize = 30L + nameBytes.size
+        val rem = ((approxOffset + headerSize) % alignment).toInt()
+        val pad = if (rem == 0) 0 else (alignment - rem)
+
+        val entry = ZipEntry(entryName).apply {
+            method = ZipEntry.STORED
+            size = data.size.toLong()
+            compressedSize = data.size.toLong()
+            this.crc = crc
+            if (pad > 0) {
+                extra = ByteArray(pad)
+            }
+        }
+        zos.putNextEntry(entry)
+        zos.write(data)
+        zos.closeEntry()
+        return approxOffset + headerSize + pad + data.size
+    }
+}

@@ -94,7 +94,8 @@ android {
 
     packaging {
         resources {
-            excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += "/META-INF/{AL2.0,LGPL2.1,DEPENDENCIES,LICENSE*,NOTICE*}"
+            excludes += "/META-INF/versions/**"
         }
     }
 
@@ -125,6 +126,10 @@ dependencies {
 
     implementation("androidx.documentfile:documentfile:1.0.1")
     implementation("io.coil-kt:coil-compose:2.6.0")
+
+    // On-device APK v1/v2/v3 signing & X.509 certificate generation
+    implementation("com.android.tools.build:apksig:8.5.1")
+    implementation("org.bouncycastle:bcpkix-jdk18on:1.78.1")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
