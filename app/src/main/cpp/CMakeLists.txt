@@ -7,11 +7,13 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_library(log-lib log)
 
-# 1. Lightweight ABI/JNI Shim (also bundled into recompiled 64-bit APKs)
+# 1. Lightweight ABI/JNI Shim + On-the-fly Mono JIT Translator
 add_library(
     emux_shim
     SHARED
     shim/emux_shim.cpp
+    recompiler/arm32_decoder.cpp
+    recompiler/a64_emitter.cpp
 )
 
 target_include_directories(

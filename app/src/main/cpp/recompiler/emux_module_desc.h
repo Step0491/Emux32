@@ -4,7 +4,7 @@
 
 namespace emux {
 
-constexpr uint64_t kEmuxModuleMagic = 0x454D555836345632ULL; // "EMUX64V2"
+constexpr uint64_t kEmuxModuleMagic = 0x454D555836345633ULL; // "EMUX64V3"
 
 struct EmuxGuestToA64 {
     uint32_t guestVaddr;
@@ -13,6 +13,11 @@ struct EmuxGuestToA64 {
 
 struct EmuxGuestImportSlot {
     uint32_t guestSlotVaddr;
+    uint32_t dynstrNameOffset;
+};
+
+struct EmuxGuestExportSlot {
+    uint32_t guestVaddr;
     uint32_t dynstrNameOffset;
 };
 
@@ -26,6 +31,8 @@ struct EmuxModuleDesc {
     uint64_t guestMinVaddr;
     uint64_t importSlots;
     uint64_t importSlotCount;
+    uint64_t exportSlots;
+    uint64_t exportSlotCount;
     uint64_t initFuncArray;
     uint64_t initFuncCount;
     uint64_t dynstrBase;

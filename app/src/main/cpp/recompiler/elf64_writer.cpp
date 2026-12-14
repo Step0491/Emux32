@@ -161,9 +161,18 @@ bool Elf64Writer::writeSharedLibrary(
     // Relocations in .rela.dyn:
     // - 7 R_AARCH64_GLOB_DAT for GOT[0..6]
     // - 1 R_AARCH64_RELATIVE for DT_INIT_ARRAY[0]
-    // - 6 R_AARCH64_RELATIVE for pointer fields inside EmuxModuleDesc
-    constexpr size_t kRelaCount = A64Emitter::kGotCount + 1 + 6;
+    // - 7 R_AARCH64_RELATIVE for pointer fields inside EmuxModuleDesc
+    constexpr size_t kRelaCount = A64Emitter::kGotCount + 1 + 7;
     const size_t relaBytes = kRelaCount * sizeof(Elf64_Rela);
+
+    std::vector<EmuxGuestExportSlot> guestExportSlots;
+    guestExportSlots.reserve(emitted.exports.size());
+    for (size_t i = 0; i < emitted.exports.size(); ++i) {
+        guestExportSlots.push_back(EmuxGuestExportSlot{
+            emitted.exports[i].guestVaddr,
+            symNameOffsets[i + 1]
+        });
+    }
 
     // Guest DT_INIT + DT_INIT_ARRAY list
     std::vector<uint32_t> guestInitFuncs;
@@ -199,7 +208,9 @@ bool Elf64Writer::writeSharedLibrary(
     const uint64_t lookupSize = emitted.lookupTable.size() * sizeof(GuestToA64Entry);
     const uint64_t importSlotsOff = alignUp(lookupOff + lookupSize, 8);
     const uint64_t importSlotsSize = guestImportSlots.size() * sizeof(EmuxGuestImportSlot);
-    const uint64_t guestInitOff = alignUp(importSlotsOff + importSlotsSize, 8);
+    const uint64_t exportSlotsOff = alignUp(importSlotsOff + importSlotsSize, 8);
+    const uint64_t exportSlotsSize = guestExportSlots.size() * sizeof(EmuxGuestExportSlot);
+    const uint64_t guestInitOff = alignUp(exportSlotsOff + exportSlotsSize, 8);
     const uint64_t guestInitSize = guestInitFuncs.size() * sizeof(uint32_t);
     const uint64_t guestDataOff = alignUp(guestInitOff + guestInitSize, 16);
     const uint64_t guestDataSize = sourceImage.flatImage.size();
@@ -332,6 +343,7 @@ bool Elf64Writer::writeSharedLibrary(
     pushRel(moduleDescOff + offsetof(EmuxModuleDesc, lookupTable), lookupOff);
     pushRel(moduleDescOff + offsetof(EmuxModuleDesc, guestImage), guestDataOff);
     pushRel(moduleDescOff + offsetof(EmuxModuleDesc, importSlots), importSlotsOff);
+    pushRel(moduleDescOff + offsetof(EmuxModuleDesc, exportSlots), exportSlotsOff);
     pushRel(moduleDescOff + offsetof(EmuxModuleDesc, initFuncArray), guestInitOff);
     pushRel(moduleDescOff + offsetof(EmuxModuleDesc, dynstrBase), dynstrOff);
     std::memcpy(outBuf.data() + relaOff, relas.data(), relaBytes);
@@ -377,6 +389,8 @@ bool Elf64Writer::writeSharedLibrary(
     desc.guestMinVaddr = sourceImage.minVaddr;
     desc.importSlots = importSlotsOff;
     desc.importSlotCount = guestImportSlots.size();
+    desc.exportSlots = exportSlotsOff;
+    desc.exportSlotCount = guestExportSlots.size();
     desc.initFuncArray = guestInitOff;
     desc.initFuncCount = guestInitFuncs.size();
     desc.dynstrBase = dynstrOff;
@@ -387,6 +401,9 @@ bool Elf64Writer::writeSharedLibrary(
     }
     if (!guestImportSlots.empty()) {
         std::memcpy(outBuf.data() + importSlotsOff, guestImportSlots.data(), importSlotsSize);
+    }
+    if (!guestExportSlots.empty()) {
+        std::memcpy(outBuf.data() + exportSlotsOff, guestExportSlots.data(), exportSlotsSize);
     }
     if (!guestInitFuncs.empty()) {
         std::memcpy(outBuf.data() + guestInitOff, guestInitFuncs.data(), guestInitSize);
