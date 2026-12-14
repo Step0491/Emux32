@@ -1877,6 +1877,9 @@ int installGuestSigAction(int sig, uint32_t actGuestPtr, uint32_t oldActGuestPtr
         errno = EINVAL;
         return -1;
     }
+    if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGABRT) {
+        return 0;
+    }
     GuestSigActionState prevState{};
     {
         std::lock_guard<std::mutex> lock(g_signalMutex);
