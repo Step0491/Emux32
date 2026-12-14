@@ -1,23 +1,12 @@
 ====================================================
 EMUX32 DEVICE LOG BUNDLE
-Build Tag : Emux32_d14-12_t19-18
-Build Time: 14/12/2026 19:18
+Build Tag : Emux32_d14-12_t19-33
+Build Time: 14/12/2026 19:33
 Device    : realme RMX5085 (SDK 37)
-Uploaded  : 2026-12-14 19:32:16
+Uploaded  : 2026-12-14 19:59:25
 ====================================================
 
 ---------- [PREVIOUS SESSION LOG (emux_execution_prev.log)] ----------
-[19:29:15.407][INFO][Emux32] Emux32 APK Recompiler (32->64) started on Android SDK 37. NativeRecompiler loaded=true
---------- beginning of main
-12-14 19:29:15.394 I/Emux32  (12665): File di log pubblico configurato: /storage/emulated/0/Emulators/Emux32/log/emux_execution.log
-12-14 19:29:15.407 I/NativeRecompiler(12665): libemux_recompiler.so loaded successfully.
-12-14 19:29:15.407 I/Emux32  (12665): Emux32 APK Recompiler (32->64) started on Android SDK 37. NativeRecompiler loaded=true
-[19:29:15.887][INFO][Emux32] Scanning APKs in: /storage/emulated/0/Emulators/Emux32
-12-14 19:29:15.887 I/Emux32  (12665): Scanning APKs in: /storage/emulated/0/Emulators/Emux32
-[19:29:16.596][INFO][Emux32] Scan complete: found 4 APKs.
-12-14 19:29:16.596 I/Emux32  (12665): Scan complete: found 4 APKs.
-
----------- [CURRENT SESSION LOG (emux_execution.log)] ----------
 [19:29:26.794][INFO][Emux32] Emux32 APK Recompiler (32->64) started on Android SDK 37. NativeRecompiler loaded=true
 --------- beginning of main
 12-14 19:29:26.782 I/Emux32  (13693): File di log pubblico configurato: /storage/emulated/0/Emulators/Emux32/log/emux_execution.log
@@ -123,4 +112,135 @@ Uploaded  : 2026-12-14 19:32:16
 [19:30:04.463][INFO][AxmlPatcher] Patched targetSdkVersion: 27 -> 30
 [19:30:07.684][INFO][ApkRecompiler] Generated signed 64-bit APK: /storage/emulated/0/Emulators/Emux32/output/cardwars-obsidian-edition-2024-androidSDK27_arm64.apk
 12-14 19:30:07.683 I/ApkRecompiler(13693): Generated signed 64-bit APK: /storage/emulated/0/Emulators/Emux32/output/cardwars-obsidian-edition-2024-androidSDK27_arm64.apk
+[19:32:20.430][INFO][Emux32] Log inviati con successo su GitHub (branch: logs, path: device_logs/latest.log)
+12-14 19:32:20.429 I/Emux32  (13693): Log inviati con successo su GitHub (branch: logs, path: device_logs/latest.log)
+[19:44:53.153][INFO][Emux32] Aggiornamento scaricato: Emux32_d14-12_t19-33.apk (66100868 byte)
+12-14 19:44:53.153 I/Emux32  (13693): Aggiornamento scaricato: Emux32_d14-12_t19-33.apk (66100868 byte)
+
+---------- [CURRENT SESSION LOG (emux_execution.log)] ----------
+[19:45:10.477][INFO][Emux32] Emux32 APK Recompiler (32->64) started on Android SDK 37. NativeRecompiler loaded=true
+--------- beginning of main
+12-14 19:45:10.437 I/Emux32  (20396): File di log pubblico configurato: /storage/emulated/0/Emulators/Emux32/log/emux_execution.log
+12-14 19:45:10.477 I/NativeRecompiler(20396): libemux_recompiler.so loaded successfully.
+12-14 19:45:10.477 I/Emux32  (20396): Emux32 APK Recompiler (32->64) started on Android SDK 37. NativeRecompiler loaded=true
+[19:45:10.969][INFO][Emux32] Scanning APKs in: /storage/emulated/0/Emulators/Emux32
+12-14 19:45:10.969 I/Emux32  (20396): Scanning APKs in: /storage/emulated/0/Emulators/Emux32
+[19:45:11.444][INFO][Emux32] Scan complete: found 2 APKs.
+12-14 19:45:11.444 I/Emux32  (20396): Scan complete: found 2 APKs.
+[19:57:41.634][INFO][ApkRecompiler] Recompiling libgwallet.so at guestBias=0x1000000...
+12-14 19:57:41.634 I/ApkRecompiler(20396): Recompiling libgwallet.so at guestBias=0x1000000...
+12-14 19:57:41.656 I/EmuxRecompiler(20396): Recompiling ELF32 -> ELF64 (bias=0x1000000): /data/user/0/com.emux.translator/cache/recompiler_work_1797274661626/in_so/libgwallet.so -> /data/user/0/com.emux.translator/cache/recompiler_work_1797274661626/out_so/libgwallet.so
+12-14 19:57:41.695 I/EmuxRecompiler(20396): Recompile success: OK|decoded=78284|translated=76202|fallback=2082|exports=1352|pltResolved=185|unresolvedBranches=19|codeBytes=783724|nextBias=17084416
+[19:57:41.704][INFO][ApkRecompiler] libgwallet.so -> AArch64 OK (decoded=78284, translated=76202, plt=185, exports=1352)
+12-14 19:57:41.704 I/ApkRecompiler(20396): libgwallet.so -> AArch64 OK (decoded=78284, translated=76202, plt=185, exports=1352)
+12-14 19:57:41.707 I/ApkRecompiler(20396): Recompiling libIAP.so at guestBias=0x1100000...
+[19:57:41.710][INFO][ApkRecompiler] Recompiling libIAP.so at guestBias=0x1100000...
+12-14 19:57:41.712 I/EmuxRecompiler(20396): Recompiling ELF32 -> ELF64 (bias=0x1100000): /data/user/0/com.emux.translator/cache/recompiler_work_1797274661626/in_so/libIAP.so -> /data/user/0/com.emux.translator/cache/recompiler_work_1797274661626/out_so/libIAP.so
+[19:57:41.715][INFO][ApkRecompiler] libIAP.so -> AArch64 OK (decoded=1112, translated=1112, plt=25, exports=27)
+12-14 19:57:41.713 I/EmuxRecompiler(20396): Recompile success: OK|decoded=1112|translated=1112|fallback=0|exports=27|pltResolved=25|unresolvedBranches=0|codeBytes=13872|nextBias=17838080
+12-14 19:57:41.714 I/ApkRecompiler(20396): libIAP.so -> AArch64 OK (decoded=1112, translated=1112, plt=25, exports=27)
+[19:57:41.720][INFO][ApkRecompiler] Recompiling libiapamazon.so at guestBias=0x1200000...
+12-14 19:57:41.717 I/ApkRecompiler(20396): Recompiling libiapamazon.so at guestBias=0x1200000...
+12-14 19:57:41.725 I/EmuxRecompiler(20396): Recompiling ELF32 -> ELF64 (bias=0x1200000): /data/user/0/com.emux.translator/cache/recompiler_work_1797274661626/in_so/libiapamazon.so -> /data/user/0/com.emux.translator/cache/recompiler_work_1797274661626/out_so/libiapamazon.so
+[19:57:41.728][INFO][ApkRecompiler] libiapamazon.so -> AArch64 OK (decoded=1662, translated=1662, plt=26, exports=42)
+12-14 19:57:41.726 I/EmuxRecompiler(20396): Recompile success: OK|decoded=1662|translated=1662|fallback=0|exports=42|pltResolved=26|unresolvedBranches=90|codeBytes=22208|nextBias=18919424
+12-14 19:57:41.726 I/ApkRecompiler(20396): libiapamazon.so -> AArch64 OK (decoded=1662, translated=1662, plt=26, exports=42)
+[19:57:41.734][INFO][ApkRecompiler] Recompiling libmono.so at guestBias=0x1300000...
+12-14 19:57:41.730 I/ApkRecompiler(20396): Recompiling libmono.so at guestBias=0x1300000...
+12-14 19:57:41.740 I/EmuxRecompiler(20396): Recompiling ELF32 -> ELF64 (bias=0x1300000): /data/user/0/com.emux.translator/cache/recompiler_work_1797274661626/in_so/libmono.so -> /data/user/0/com.emux.translator/cache/recompiler_work_1797274661626/out_so/libmono.so
+12-14 19:57:41.744 I/EmuxRecompiler(20396): Recompile success: OK|decoded=16934|translated=16215|fallback=719|exports=226|pltResolved=324|unresolvedBranches=0|codeBytes=219680|nextBias=20062208
+[19:57:41.747][INFO][ApkRecompiler] libmono.so -> AArch64 OK (decoded=16934, translated=16215, plt=324, exports=226)
+12-14 19:57:41.746 I/ApkRecompiler(20396): libmono.so -> AArch64 OK (decoded=16934, translated=16215, plt=324, exports=226)
+[19:57:41.753][INFO][ApkRecompiler] Recompiling libmzwinject.so at guestBias=0x1400000...
+12-14 19:57:41.749 I/ApkRecompiler(20396): Recompiling libmzwinject.so at guestBias=0x1400000...
+12-14 19:57:41.756 I/EmuxRecompiler(20396): Recompiling ELF32 -> ELF64 (bias=0x1400000): /data/user/0/com.emux.translator/cache/recompiler_work_1797274661626/in_so/libmzwinject.so -> /data/user/0/com.emux.translator/cache/recompiler_work_1797274661626/out_so/libmzwinject.so
+[19:57:41.760][INFO][ApkRecompiler] libmzwinject.so -> AArch64 OK (decoded=6683, translated=6384, plt=75, exports=140)
+12-14 19:57:41.757 I/EmuxRecompiler(20396): Recompile success: OK|decoded=6683|translated=6384|fallback=299|exports=140|pltResolved=75|unresolvedBranches=11|codeBytes=71568|nextBias=21012480
+12-14 19:57:41.758 I/ApkRecompiler(20396): libmzwinject.so -> AArch64 OK (decoded=6683, translated=6384, plt=75, exports=140)
+12-14 19:57:41.762 I/ApkRecompiler(20396): Recompiling libngserv.so at guestBias=0x1500000...
+[19:57:41.766][INFO][ApkRecompiler] Recompiling libngserv.so at guestBias=0x1500000...
+12-14 19:57:41.805 I/EmuxRecompiler(20396): Recompiling ELF32 -> ELF64 (bias=0x1500000): /data/user/0/com.emux.translator/cache/recompiler_work_1797274661626/in_so/libngserv.so -> /data/user/0/com.emux.translator/cache/recompiler_work_1797274661626/out_so/libngserv.so
+12-14 19:57:41.840 I/EmuxRecompiler(20396): Recompile success: OK|decoded=177537|translated=173449|fallback=4088|exports=3149|pltResolved=282|unresolvedBranches=51|codeBytes=1816056|nextBias=22728704
+[19:57:41.847][INFO][ApkRecompiler] libngserv.so -> AArch64 OK (decoded=177537, translated=173449, plt=282, exports=3149)
+12-14 19:57:41.847 I/ApkRecompiler(20396): libngserv.so -> AArch64 OK (decoded=177537, translated=173449, plt=282, exports=3149)
+[19:57:41.852][INFO][ApkRecompiler] Recompiling libunity.so at guestBias=0x1600000...
+12-14 19:57:41.850 I/ApkRecompiler(20396): Recompiling libunity.so at guestBias=0x1600000...
+12-14 19:57:41.854 I/EmuxRecompiler(20396): Recompiling ELF32 -> ELF64 (bias=0x1600000): /data/user/0/com.emux.translator/cache/recompiler_work_1797274661626/in_so/libunity.so -> /data/user/0/com.emux.translator/cache/recompiler_work_1797274661626/out_so/libunity.so
+[19:57:41.858][INFO][ApkRecompiler] libunity.so -> AArch64 OK (decoded=9963, translated=9754, plt=154, exports=56)
+12-14 19:57:41.856 I/EmuxRecompiler(20396): Recompile success: OK|decoded=9963|translated=9754|fallback=209|exports=56|pltResolved=154|unresolvedBranches=0|codeBytes=95344|nextBias=23162880
+12-14 19:57:41.857 I/ApkRecompiler(20396): libunity.so -> AArch64 OK (decoded=9963, translated=9754, plt=154, exports=56)
+12-14 19:57:41.879 I/EmuxShim64(32320): Reserved 512MB 32-bit guest arena at 0x7be0000000
+12-14 19:57:41.880 I/EmuxShim64(32320): Initialized module: guest=[0x1000000..0x104b000), lookup=78284, exports=1352, imports=171
+[19:57:41.890][INFO][ApkRecompiler] [VerifyLoad] libgwallet.so -> SIGNAL 11 si_addr=0x7cde02afee
+12-14 19:57:41.890 I/ApkRecompiler(20396): [VerifyLoad] libgwallet.so -> SIGNAL 11 si_addr=0x7cde02afee
+12-14 19:57:41.905 I/EmuxShim64(32322): Reserved 512MB 32-bit guest arena at 0x7be0000000
+12-14 19:57:41.905 I/EmuxShim64(32322): Initialized module: guest=[0x1100000..0x1103000), lookup=1112, exports=27, imports=4
+[19:57:41.915][INFO][ApkRecompiler] [VerifyLoad] libIAP.so -> DLOPEN_OK
+12-14 19:57:41.915 I/ApkRecompiler(20396): [VerifyLoad] libIAP.so -> DLOPEN_OK
+12-14 19:57:41.930 I/EmuxShim64(32324): Reserved 512MB 32-bit guest arena at 0x7be0000000
+12-14 19:57:41.930 I/EmuxShim64(32324): Initialized module: guest=[0x1200000..0x120b000), lookup=1662, exports=42, imports=4
+[19:57:41.944][INFO][ApkRecompiler] [VerifyLoad] libiapamazon.so -> DLOPEN_OK
+12-14 19:57:41.944 I/ApkRecompiler(20396): [VerifyLoad] libiapamazon.so -> DLOPEN_OK
+12-14 19:57:41.962 I/EmuxShim64(32325): Reserved 512MB 32-bit guest arena at 0x7be0000000
+12-14 19:57:41.963 I/EmuxShim64(32325): Initialized module: guest=[0x1300000..0x1322000), lookup=16934, exports=226, imports=39
+[19:57:41.974][INFO][ApkRecompiler] [VerifyLoad] libmono.so -> DLOPEN_OK
+12-14 19:57:41.974 I/ApkRecompiler(20396): [VerifyLoad] libmono.so -> DLOPEN_OK
+12-14 19:57:41.995 I/EmuxShim64(32326): Reserved 512MB 32-bit guest arena at 0x7be0000000
+12-14 19:57:41.995 I/EmuxShim64(32326): Initialized module: guest=[0x1400000..0x140a000), lookup=6683, exports=140, imports=24
+[19:57:42.008][INFO][ApkRecompiler] [VerifyLoad] libmzwinject.so -> DLOPEN_OK
+12-14 19:57:42.007 I/ApkRecompiler(20396): [VerifyLoad] libmzwinject.so -> DLOPEN_OK
+12-14 19:57:42.032 I/EmuxShim64(32327): Reserved 512MB 32-bit guest arena at 0x7be0000000
+12-14 19:57:42.035 I/EmuxShim64(32327): Initialized module: guest=[0x1500000..0x15ad000), lookup=177537, exports=3149, imports=202
+[19:57:42.051][INFO][ApkRecompiler] [VerifyLoad] libngserv.so -> SIGNAL 11 si_addr=0xfe05f5f6
+12-14 19:57:42.051 I/ApkRecompiler(20396): [VerifyLoad] libngserv.so -> SIGNAL 11 si_addr=0xfe05f5f6
+12-14 19:57:42.075 I/EmuxShim64(32328): Reserved 512MB 32-bit guest arena at 0x7be0000000
+12-14 19:57:42.076 I/EmuxShim64(32328): Initialized module: guest=[0x1600000..0x1617000), lookup=9963, exports=56, imports=39
+[19:57:42.087][INFO][ApkRecompiler] [VerifyLoad] libunity.so -> DLOPEN_OK
+12-14 19:57:42.087 I/ApkRecompiler(20396): [VerifyLoad] libunity.so -> DLOPEN_OK
+[19:57:42.093][INFO][AxmlPatcher] Patched minSdkVersion: 7 -> 21
+[19:57:42.097][INFO][AxmlPatcher] Patched targetSdkVersion: 13 -> 30
+[19:57:44.612][INFO][ApkRecompiler] Generated signed 64-bit APK: /storage/emulated/0/Emulators/Emux32/output/01319-BLOOD-GLORY-v.1.1.6_arm64.apk
+12-14 19:57:44.612 I/ApkRecompiler(20396): Generated signed 64-bit APK: /storage/emulated/0/Emulators/Emux32/output/01319-BLOOD-GLORY-v.1.1.6_arm64.apk
+[19:57:53.832][INFO][ApkRecompiler] Recompiling libAmazonIapV2Bridge.so at guestBias=0x1000000...
+12-14 19:57:53.832 I/ApkRecompiler(20396): Recompiling libAmazonIapV2Bridge.so at guestBias=0x1000000...
+12-14 19:57:53.840 I/EmuxRecompiler(20396): Recompiling ELF32 -> ELF64 (bias=0x1000000): /data/user/0/com.emux.translator/cache/recompiler_work_1797274673809/in_so/libAmazonIapV2Bridge.so -> /data/user/0/com.emux.translator/cache/recompiler_work_1797274673809/out_so/libAmazonIapV2Bridge.so
+[19:57:53.844][INFO][ApkRecompiler] libAmazonIapV2Bridge.so -> AArch64 OK (decoded=2297, translated=2160, plt=30, exports=64)
+12-14 19:57:53.842 I/EmuxRecompiler(20396): Recompile success: OK|decoded=2297|translated=2160|fallback=137|exports=64|pltResolved=30|unresolvedBranches=87|codeBytes=27616|nextBias=16801792
+[19:57:53.849][INFO][ApkRecompiler] Recompiling libmain.so at guestBias=0x1100000...
+12-14 19:57:53.843 I/ApkRecompiler(20396): libAmazonIapV2Bridge.so -> AArch64 OK (decoded=2297, translated=2160, plt=30, exports=64)
+12-14 19:57:53.847 I/ApkRecompiler(20396): Recompiling libmain.so at guestBias=0x1100000...
+12-14 19:57:53.853 I/EmuxRecompiler(20396): Recompiling ELF32 -> ELF64 (bias=0x1100000): /data/user/0/com.emux.translator/cache/recompiler_work_1797274673809/in_so/libmain.so -> /data/user/0/com.emux.translator/cache/recompiler_work_1797274673809/out_so/libmain.so
+[19:57:53.859][INFO][ApkRecompiler] libmain.so -> AArch64 OK (decoded=5011, translated=4874, plt=200, exports=59)
+12-14 19:57:53.857 I/EmuxRecompiler(20396): Recompile success: OK|decoded=5011|translated=4874|fallback=137|exports=59|pltResolved=200|unresolvedBranches=0|codeBytes=63200|nextBias=17862656
+[19:57:53.863][INFO][ApkRecompiler] Recompiling libmono.so at guestBias=0x1200000...
+12-14 19:57:53.859 I/ApkRecompiler(20396): libmain.so -> AArch64 OK (decoded=5011, translated=4874, plt=200, exports=59)
+12-14 19:57:53.862 I/ApkRecompiler(20396): Recompiling libmono.so at guestBias=0x1200000...
+12-14 19:57:53.909 I/EmuxRecompiler(20396): Recompiling ELF32 -> ELF64 (bias=0x1200000): /data/user/0/com.emux.translator/cache/recompiler_work_1797274673809/in_so/libmono.so -> /data/user/0/com.emux.translator/cache/recompiler_work_1797274673809/out_so/libmono.so
+12-14 19:57:54.064 I/EmuxRecompiler(20396): Recompile success: OK|decoded=697563|translated=695771|fallback=1792|exports=910|pltResolved=4993|unresolvedBranches=1|codeBytes=6432304|nextBias=22757376
+[19:57:54.095][INFO][ApkRecompiler] libmono.so -> AArch64 OK (decoded=697563, translated=695771, plt=4993, exports=910)
+12-14 19:57:54.095 I/ApkRecompiler(20396): libmono.so -> AArch64 OK (decoded=697563, translated=695771, plt=4993, exports=910)
+[19:57:54.101][INFO][ApkRecompiler] Recompiling libunity.so at guestBias=0x1600000...
+12-14 19:57:54.098 I/ApkRecompiler(20396): Recompiling libunity.so at guestBias=0x1600000...
+12-14 19:57:54.218 I/EmuxRecompiler(20396): Recompiling ELF32 -> ELF64 (bias=0x1600000): /data/user/0/com.emux.translator/cache/recompiler_work_1797274673809/in_so/libunity.so -> /data/user/0/com.emux.translator/cache/recompiler_work_1797274673809/out_so/libunity.so
+12-14 19:57:54.823 I/EmuxRecompiler(20396): Recompile success: OK|decoded=3142908|translated=2969632|fallback=173276|exports=155|pltResolved=13203|unresolvedBranches=316|codeBytes=27522684|nextBias=39538688
+[19:57:54.953][INFO][ApkRecompiler] libunity.so -> AArch64 OK (decoded=3142908, translated=2969632, plt=13203, exports=155)
+12-14 19:57:54.953 I/ApkRecompiler(20396): libunity.so -> AArch64 OK (decoded=3142908, translated=2969632, plt=13203, exports=155)
+12-14 19:57:54.983 I/EmuxShim64(32506): Reserved 512MB 32-bit guest arena at 0x7bcb000000
+12-14 19:57:54.983 I/EmuxShim64(32506): Initialized module: guest=[0x1000000..0x1006000), lookup=2297, exports=64, imports=15
+[19:57:55.011][INFO][ApkRecompiler] [VerifyLoad] libAmazonIapV2Bridge.so -> DLOPEN_OK
+12-14 19:57:55.011 I/ApkRecompiler(20396): [VerifyLoad] libAmazonIapV2Bridge.so -> DLOPEN_OK
+12-14 19:57:55.035 I/EmuxShim64(32507): Reserved 512MB 32-bit guest arena at 0x7bcb000000
+12-14 19:57:55.036 I/EmuxShim64(32507): Initialized module: guest=[0x1100000..0x1109000), lookup=5011, exports=59, imports=89
+[19:57:55.063][INFO][ApkRecompiler] [VerifyLoad] libmain.so -> DLOPEN_OK
+12-14 19:57:55.063 I/ApkRecompiler(20396): [VerifyLoad] libmain.so -> DLOPEN_OK
+12-14 19:57:55.086 I/EmuxShim64(32508): Reserved 512MB 32-bit guest arena at 0x7bcb000000
+12-14 19:57:55.089 I/EmuxShim64(32508): Initialized module: guest=[0x1200000..0x15b4000), lookup=697563, exports=910, imports=266
+[19:57:55.121][INFO][ApkRecompiler] [VerifyLoad] libmono.so -> DLOPEN_OK
+12-14 19:57:55.121 I/ApkRecompiler(20396): [VerifyLoad] libmono.so -> DLOPEN_OK
+[19:57:55.181][INFO][ApkRecompiler] [VerifyLoad] libunity.so -> DLOPEN_ERR: dlopen failed: library "libmain.so" not found: needed by /data/data/com.emux.translator/cache/recompiler_work_1797274673809/out_so/libunity.so in namespace clns-9
+12-14 19:57:55.181 I/ApkRecompiler(20396): [VerifyLoad] libunity.so -> DLOPEN_ERR: dlopen failed: library "libmain.so" not found: needed by /data/data/com.emux.translator/cache/recompiler_work_1797274673809/out_so/libunity.so in namespace clns-9
+[19:57:55.185][INFO][AxmlPatcher] Patched minSdkVersion: 15 -> 21
+[19:57:55.186][INFO][AxmlPatcher] Patched targetSdkVersion: 27 -> 30
+[19:57:57.733][INFO][ApkRecompiler] Generated signed 64-bit APK: /storage/emulated/0/Emulators/Emux32/output/cardwars-obsidian-edition-2024-androidSDK27_arm64.apk
+12-14 19:57:57.733 I/ApkRecompiler(20396): Generated signed 64-bit APK: /storage/emulated/0/Emulators/Emux32/output/cardwars-obsidian-edition-2024-androidSDK27_arm64.apk
 
