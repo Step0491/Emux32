@@ -3489,6 +3489,7 @@ EmuxRet2 emux_shim_call_import(
     if (std::strcmp(symName, "dlopen") == 0) {
         const char* path = reinterpret_cast<const char*>(guestToHost(a0));
         void* h = dlopen(path, static_cast<int>(a1));
+        __android_log_print(ANDROID_LOG_INFO, "EmuxShim64", "dlopen(%s) -> %p", path ? path : "(null)", h);
         if (!h) return ret1(0);
         std::lock_guard<std::mutex> lock(g_moduleMutex);
         uint32_t tok = kDlopenTokenBase + g_nextDlopenId * 4u;

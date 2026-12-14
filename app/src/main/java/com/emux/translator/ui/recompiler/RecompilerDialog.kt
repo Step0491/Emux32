@@ -49,6 +49,13 @@ fun RecompilerDialog(
         }
     }
 
+    LaunchedEffect(result?.success, result?.outputApk) {
+        val outApk = result?.outputApk
+        if (result?.success == true && outApk != null) {
+            onInstallApk(outApk)
+        }
+    }
+
     Dialog(onDismissRequest = { if (!isRecompiling) onDismiss() }) {
         Surface(
             shape = RoundedCornerShape(16.dp),
