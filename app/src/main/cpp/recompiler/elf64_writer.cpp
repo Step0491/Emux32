@@ -216,7 +216,9 @@ bool Elf64Writer::writeSharedLibrary(
     const uint64_t guestInitSize = guestInitFuncs.size() * sizeof(uint32_t);
     const uint64_t guestDataOff = alignUp(guestInitOff + guestInitSize, 16);
     const uint64_t guestDataSize = sourceImage.flatImage.size();
-    const uint64_t totalFileSize = guestDataOff + guestDataSize;
+    const uint64_t rwEnd = guestDataOff + guestDataSize;
+    const uint64_t shdrOff = alignUp(rwEnd, 8);
+    const uint64_t totalFileSize = shdrOff + sizeof(Elf64_Shdr);
 
     std::vector<Elf64_Dyn> dynEntries;
     auto pushDyn = [&](Elf64_Sxword tag, Elf64_Xword val) {
@@ -255,11 +257,13 @@ bool Elf64Writer::writeSharedLibrary(
     ehdr.e_version = EV_CURRENT;
     ehdr.e_entry = textOff;
     ehdr.e_phoff = phdrOff;
+    ehdr.e_shoff = shdrOff;
     ehdr.e_ehsize = sizeof(Elf64_Ehdr);
     ehdr.e_phentsize = sizeof(Elf64_Phdr);
     ehdr.e_phnum = kPhnum;
     ehdr.e_shentsize = sizeof(Elf64_Shdr);
-    ehdr.e_shstrndx = SHN_UNDEF;
+    ehdr.e_shnum = 1;
+    ehdr.e_shstrndx = 0;
     std::memcpy(outBuf.data(), &ehdr, sizeof(ehdr));
 
     // Elf64_Phdr[4]
@@ -278,8 +282,8 @@ bool Elf64Writer::writeSharedLibrary(
     phdrs[1].p_offset = rwOff;
     phdrs[1].p_vaddr = rwVaddr;
     phdrs[1].p_paddr = rwVaddr;
-    phdrs[1].p_filesz = totalFileSize - rwOff;
-    phdrs[1].p_memsz = totalFileSize - rwOff;
+    phdrs[1].p_filesz = rwEnd - rwOff;
+    phdrs[1].p_memsz = rwEnd - rwOff;
     phdrs[1].p_align = kPageAlign;
 
     phdrs[2].p_type = PT_DYNAMIC;
