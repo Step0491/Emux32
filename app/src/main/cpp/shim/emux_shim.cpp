@@ -1632,58 +1632,58 @@ void ensureBionicGlobalsAllocatedLocked(uint8_t* arena) {
 }
 
 struct alignas(8) Arm32Stat64 {
-    uint64_t st_dev;
-    uint32_t __pad0;
-    uint32_t __st_ino;
-    uint32_t st_mode;
-    uint32_t st_nlink;
-    uint32_t st_uid;
-    uint32_t st_gid;
-    uint64_t st_rdev;
-    uint32_t __pad3;
-    int64_t  st_size;
-    uint32_t st_blksize;
-    uint64_t st_blocks;
-    int32_t  st_atime_sec;
-    int32_t  st_atime_nsec;
-    int32_t  st_mtime_sec;
-    int32_t  st_mtime_nsec;
-    int32_t  st_ctime_sec;
-    int32_t  st_ctime_nsec;
-    uint64_t st_ino;
+    uint64_t dev;
+    uint32_t pad0;
+    uint32_t short_ino;
+    uint32_t mode;
+    uint32_t nlink;
+    uint32_t uid;
+    uint32_t gid;
+    uint64_t rdev;
+    uint32_t pad3;
+    int64_t  size;
+    uint32_t blksize;
+    uint64_t blocks;
+    int32_t  atime_sec;
+    int32_t  atime_nsec;
+    int32_t  mtime_sec;
+    int32_t  mtime_nsec;
+    int32_t  ctime_sec;
+    int32_t  ctime_nsec;
+    uint64_t ino;
 };
 static_assert(sizeof(Arm32Stat64) == 104, "ARM32 struct stat64 must be 104 bytes");
-static_assert(offsetof(Arm32Stat64, st_size) == 48, "ARM32 st_size must be at offset 48");
-static_assert(offsetof(Arm32Stat64, st_ino) == 96, "ARM32 st_ino must be at offset 96");
+static_assert(offsetof(Arm32Stat64, size) == 48, "ARM32 st_size must be at offset 48");
+static_assert(offsetof(Arm32Stat64, ino) == 96, "ARM32 st_ino must be at offset 96");
 
 void writeArm32Stat(uint32_t dstGuestAddr, const struct stat& st) {
     if (!isGuestPtr(dstGuestAddr) || !g_guestArenaBase) return;
     Arm32Stat64 s32{};
-    s32.st_dev = static_cast<uint64_t>(st.st_dev);
-    s32.__st_ino = static_cast<uint32_t>(st.st_ino);
-    s32.st_mode = static_cast<uint32_t>(st.st_mode);
-    s32.st_nlink = static_cast<uint32_t>(st.st_nlink);
-    s32.st_uid = static_cast<uint32_t>(st.st_uid);
-    s32.st_gid = static_cast<uint32_t>(st.st_gid);
-    s32.st_rdev = static_cast<uint64_t>(st.st_rdev);
-    s32.st_size = static_cast<int64_t>(st.st_size);
-    s32.st_blksize = static_cast<uint32_t>(st.st_blksize);
-    s32.st_blocks = static_cast<uint64_t>(st.st_blocks);
-    s32.st_atime_sec = static_cast<int32_t>(st.st_atim.tv_sec);
-    s32.st_atime_nsec = static_cast<int32_t>(st.st_atim.tv_nsec);
-    s32.st_mtime_sec = static_cast<int32_t>(st.st_mtim.tv_sec);
-    s32.st_mtime_nsec = static_cast<int32_t>(st.st_mtim.tv_nsec);
-    s32.st_ctime_sec = static_cast<int32_t>(st.st_ctim.tv_sec);
-    s32.st_ctime_nsec = static_cast<int32_t>(st.st_ctim.tv_nsec);
-    s32.st_ino = static_cast<uint64_t>(st.st_ino);
+    s32.dev = static_cast<uint64_t>(st.st_dev);
+    s32.short_ino = static_cast<uint32_t>(st.st_ino);
+    s32.mode = static_cast<uint32_t>(st.st_mode);
+    s32.nlink = static_cast<uint32_t>(st.st_nlink);
+    s32.uid = static_cast<uint32_t>(st.st_uid);
+    s32.gid = static_cast<uint32_t>(st.st_gid);
+    s32.rdev = static_cast<uint64_t>(st.st_rdev);
+    s32.size = static_cast<int64_t>(st.st_size);
+    s32.blksize = static_cast<uint32_t>(st.st_blksize);
+    s32.blocks = static_cast<uint64_t>(st.st_blocks);
+    s32.atime_sec = static_cast<int32_t>(st.st_atim.tv_sec);
+    s32.atime_nsec = static_cast<int32_t>(st.st_atim.tv_nsec);
+    s32.mtime_sec = static_cast<int32_t>(st.st_mtim.tv_sec);
+    s32.mtime_nsec = static_cast<int32_t>(st.st_mtim.tv_nsec);
+    s32.ctime_sec = static_cast<int32_t>(st.st_ctim.tv_sec);
+    s32.ctime_nsec = static_cast<int32_t>(st.st_ctim.tv_nsec);
+    s32.ino = static_cast<uint64_t>(st.st_ino);
     std::memcpy(g_guestArenaBase + dstGuestAddr, &s32, sizeof(s32));
 }
 
 struct Arm32SigInfo {
-    int32_t si_signo;
-    int32_t si_errno;
-    int32_t si_code;
-    uint32_t si_addr;
+    int32_t signo;
+    int32_t err;
+    int32_t code;
+    uint32_t fault_addr;
     uint8_t pad[112];
 };
 static_assert(sizeof(Arm32SigInfo) == 128, "Arm32SigInfo must be 128 bytes");
@@ -1770,15 +1770,15 @@ void hostSignalTrampoline(int sig, siginfo_t* info, void* uctxVoid) {
     uint32_t handlerSp = (ucGuest - 32u) & ~15u;
 
     Arm32SigInfo si32{};
-    si32.si_signo = sig;
-    si32.si_errno = info ? info->si_errno : 0;
-    si32.si_code = info ? info->si_code : 0;
-    si32.si_addr = faultInArena
+    si32.signo = sig;
+    si32.err = info ? info->si_errno : 0;
+    si32.code = info ? info->si_code : 0;
+    si32.fault_addr = faultInArena
         ? static_cast<uint32_t>(faultAddr - reinterpret_cast<uintptr_t>(g_guestArenaBase))
         : 0u;
 
     Arm32UContext uc32{};
-    uc32.uc_mcontext.fault_address = si32.si_addr;
+    uc32.uc_mcontext.fault_address = si32.fault_addr;
 #ifdef __aarch64__
     if (uc64) {
         uc32.uc_mcontext.arm_r0 = static_cast<uint32_t>(uc64->uc_mcontext.regs[0]);
