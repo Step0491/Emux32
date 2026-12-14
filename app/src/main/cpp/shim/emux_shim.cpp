@@ -2035,8 +2035,8 @@ enum SlItfKind : uint32_t {
 
 std::mutex g_slMutex;
 uint32_t g_slVtableAddrs[kSlKindCount]{};
-std::unordered_map<uint32_t, void*> g_slGuestToHost;
-std::unordered_map<void*, uint32_t> g_slHostToGuest;
+std::unordered_map<uint32_t, const void*> g_slGuestToHost;
+std::unordered_map<const void*, uint32_t> g_slHostToGuest;
 std::unordered_map<uint32_t, SLInterfaceID> g_slIidGuestToHost;
 
 struct SlCallbackEntry {
@@ -2044,7 +2044,7 @@ struct SlCallbackEntry {
     uint32_t cb32{0};
     uint32_t ctx32{0};
 };
-std::unordered_map<void*, SlCallbackEntry> g_slCallbacks;
+std::unordered_map<const void*, SlCallbackEntry> g_slCallbacks;
 
 void ensureSlVtablesLocked() {
     if (!g_guestArenaBase || g_slVtableAddrs[0] != 0) return;
@@ -2059,7 +2059,7 @@ void ensureSlVtablesLocked() {
     }
 }
 
-uint32_t wrapSlItf(void* hostItf, uint32_t kind) {
+uint32_t wrapSlItf(const void* hostItf, uint32_t kind) {
     if (!hostItf || kind >= kSlKindCount) return 0;
     if (!g_guestArenaBase) emux_shim_get_arena();
     std::lock_guard<std::mutex> jlock(g_jniMutex);
@@ -2081,7 +2081,7 @@ T unwrapSlItf(uint64_t val) {
     if (addr == 0) return nullptr;
     std::lock_guard<std::mutex> lock(g_slMutex);
     auto it = g_slGuestToHost.find(addr);
-    if (it != g_slGuestToHost.end()) return reinterpret_cast<T>(it->second);
+    if (it != g_slGuestToHost.end()) return reinterpret_cast<T>(const_cast<void*>(it->second));
     return nullptr;
 }
 
@@ -2110,7 +2110,7 @@ void SLAPIENTRY slBqHostCallback(SLAndroidSimpleBufferQueueItf caller, void* /*p
     SlCallbackEntry entry{};
     {
         std::lock_guard<std::mutex> lock(g_slMutex);
-        auto it = g_slCallbacks.find(reinterpret_cast<void*>(caller));
+        auto it = g_slCallbacks.find(static_cast<const void*>(caller));
         if (it == g_slCallbacks.end()) return;
         entry = it->second;
     }
@@ -2124,7 +2124,7 @@ void SLAPIENTRY slPlayHostCallback(SLPlayItf caller, void* /*pContext*/, SLuint3
     SlCallbackEntry entry{};
     {
         std::lock_guard<std::mutex> lock(g_slMutex);
-        auto it = g_slCallbacks.find(reinterpret_cast<void*>(caller));
+        auto it = g_slCallbacks.find(static_cast<const void*>(caller));
         if (it == g_slCallbacks.end()) return;
         entry = it->second;
     }
@@ -2138,7 +2138,7 @@ void SLAPIENTRY slObjHostCallback(SLObjectItf caller, const void* /*pContext*/, 
     SlCallbackEntry entry{};
     {
         std::lock_guard<std::mutex> lock(g_slMutex);
-        auto it = g_slCallbacks.find(reinterpret_cast<void*>(caller));
+        auto it = g_slCallbacks.find(static_cast<const void*>(caller));
         if (it == g_slCallbacks.end()) return;
         entry = it->second;
     }
@@ -2191,7 +2191,7 @@ EmuxRet2 dispatchOpenSlCall(uint32_t kind, uint32_t slot, uint64_t a0, uint64_t 
                 uint32_t cb32 = static_cast<uint32_t>(a1);
                 {
                     std::lock_guard<std::mutex> lock(g_slMutex);
-                    g_slCallbacks[reinterpret_cast<void*>(obj)] = SlCallbackEntry{static_cast<uint32_t>(a0), cb32, static_cast<uint32_t>(a2)};
+                    g_slCallbacks[static_cast<const void*>(obj)] = SlCallbackEntry{static_cast<uint32_t>(a0), cb32, static_cast<uint32_t>(a2)};
                 }
                 return ret1((*obj)->RegisterCallback(obj, cb32 ? slObjHostCallback : nullptr, nullptr));
             }
@@ -2199,7 +2199,12 @@ EmuxRet2 dispatchOpenSlCall(uint32_t kind, uint32_t slot, uint64_t a0, uint64_t 
             case 6: (*obj)->Destroy(obj); return ret1(0);
             case 7: return ret1((*obj)->SetPriority(obj, static_cast<SLint32>(a1), static_cast<SLboolean>(a2)));
             case 8: return ret1((*obj)->GetPriority(obj, reinterpret_cast<SLint32*>(guestToHost(a1)), reinterpret_cast<SLboolean*>(guestToHost(a2))));
-            case 9: return ret1((*obj)->SetLossOfControlInterfaces(obj, static_cast<SLboolean>(a1)));
+            case 9: {
+                SLint16 numIfs = static_cast<SLint16>(a1);
+                std::vector<SLInterfaceID> iids;
+                if (numIfs > 0) readIids(static_cast<uint32_t>(numIfs), static_cast<uint32_t>(a2), iids);
+                return ret1((*obj)->SetLossOfControlInterfaces(obj, numIfs, iids.empty() ? nullptr : iids.data(), static_cast<SLboolean>(a3)));
+            }
             default: return ret1(SL_RESULT_FEATURE_UNSUPPORTED);
         }
     }
@@ -2287,7 +2292,7 @@ EmuxRet2 dispatchOpenSlCall(uint32_t kind, uint32_t slot, uint64_t a0, uint64_t 
                 uint32_t cb32 = static_cast<uint32_t>(a1);
                 {
                     std::lock_guard<std::mutex> lock(g_slMutex);
-                    g_slCallbacks[reinterpret_cast<void*>(play)] = SlCallbackEntry{static_cast<uint32_t>(a0), cb32, static_cast<uint32_t>(a2)};
+                    g_slCallbacks[static_cast<const void*>(play)] = SlCallbackEntry{static_cast<uint32_t>(a0), cb32, static_cast<uint32_t>(a2)};
                 }
                 return ret1((*play)->RegisterCallback(play, cb32 ? slPlayHostCallback : nullptr, nullptr));
             }
@@ -2308,7 +2313,7 @@ EmuxRet2 dispatchOpenSlCall(uint32_t kind, uint32_t slot, uint64_t a0, uint64_t 
                 uint32_t cb32 = static_cast<uint32_t>(a1);
                 {
                     std::lock_guard<std::mutex> lock(g_slMutex);
-                    g_slCallbacks[reinterpret_cast<void*>(bq)] = SlCallbackEntry{static_cast<uint32_t>(a0), cb32, static_cast<uint32_t>(a2)};
+                    g_slCallbacks[static_cast<const void*>(bq)] = SlCallbackEntry{static_cast<uint32_t>(a0), cb32, static_cast<uint32_t>(a2)};
                 }
                 return ret1((*bq)->RegisterCallback(bq, cb32 ? slBqHostCallback : nullptr, nullptr));
             }
