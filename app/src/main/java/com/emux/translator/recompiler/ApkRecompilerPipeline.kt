@@ -8,6 +8,8 @@ import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.FilterOutputStream
+import java.io.OutputStream
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
@@ -190,10 +192,9 @@ object ApkRecompilerPipeline {
                     EmuxLogger.w(TAG, "libemux_shim.so not found in ${context.applicationInfo.nativeLibraryDir}")
                 }
 
-                onProgress("Repackaging & aligning 64-bit APK...", 0.72f)
-                ZipOutputStream(BufferedOutputStream(FileOutputStream(unsignedApk))).use { zos ->
-                    var currentOffset = 0L
-
+                onProgress("Repackaging, patching manifest & aligning 64-bit APK...", 0.72f)
+                val countingOut = CountingOutputStream(BufferedOutputStream(FileOutputStream(unsignedApk)))
+                ZipOutputStream(countingOut).use { zos ->
                     // Copy non-native, non-signature entries
                     val allEntries = zip.entries().asSequence().toList()
                     for (entry in allEntries) {
@@ -209,9 +210,13 @@ object ApkRecompilerPipeline {
                             continue
                         }
 
-                        val bytes = zip.getInputStream(entry).use { it.readBytes() }
+                        var bytes = zip.getInputStream(entry).use { it.readBytes() }
+                        if (name == "AndroidManifest.xml") {
+                            bytes = AxmlManifestPatcher.patchManifest(bytes)
+                        }
                         if (name == "resources.arsc") {
-                            currentOffset = writeStoredAligned(zos, name, bytes, 4, currentOffset)
+                            zos.flush()
+                            writeStoredAligned(zos, name, bytes, 4, countingOut.bytesWritten)
                         } else {
                             val outEntry = ZipEntry(name).apply {
                                 method = ZipEntry.DEFLATED
@@ -219,15 +224,14 @@ object ApkRecompilerPipeline {
                             zos.putNextEntry(outEntry)
                             zos.write(bytes)
                             zos.closeEntry()
-                            // Approximate offset tracking; ZipOutputStream writes compressed size
-                            currentOffset += 30L + name.toByteArray(Charsets.UTF_8).size + bytes.size
                         }
                     }
 
-                    // Write all recompiled arm64-v8a .so files + libemux_shim.so as STORED
+                    // Write all recompiled arm64-v8a .so files + libemux_shim.so as STORED with exact 4096-byte alignment
                     for ((entryName, file) in recompiledFiles) {
                         val bytes = FileInputStream(file).use { it.readBytes() }
-                        currentOffset = writeStoredAligned(zos, entryName, bytes, 4096, currentOffset)
+                        zos.flush()
+                        writeStoredAligned(zos, entryName, bytes, 4096, countingOut.bytesWritten)
                     }
                 }
             }
@@ -235,7 +239,7 @@ object ApkRecompilerPipeline {
             onProgress("Signing 64-bit APK (v1/v2/v3)...", 0.88f)
             outputApk.parentFile?.mkdirs()
             if (outputApk.exists()) outputApk.delete()
-            ApkSignerHelper.signApk(context, unsignedApk, outputApk, minSdkVersion = 24)
+            ApkSignerHelper.signApk(context, unsignedApk, outputApk, minSdkVersion = 21)
 
             onProgress("Recompilation complete!", 1.0f)
             EmuxLogger.i(TAG, "Generated signed 64-bit APK: ${outputApk.absolutePath}")
@@ -266,17 +270,32 @@ object ApkRecompilerPipeline {
             upper.endsWith(".EC")
     }
 
+    private class CountingOutputStream(out: OutputStream) : FilterOutputStream(out) {
+        var bytesWritten: Long = 0L
+            private set
+
+        override fun write(b: Int) {
+            out.write(b)
+            bytesWritten++
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            out.write(b, off, len)
+            bytesWritten += len
+        }
+    }
+
     private fun writeStoredAligned(
         zos: ZipOutputStream,
         entryName: String,
         data: ByteArray,
         alignment: Int,
-        approxOffset: Long
-    ): Long {
+        exactOffset: Long
+    ) {
         val crc = CRC32().apply { update(data) }.value
         val nameBytes = entryName.toByteArray(Charsets.UTF_8)
         val headerSize = 30L + nameBytes.size
-        val rem = ((approxOffset + headerSize) % alignment).toInt()
+        val rem = ((exactOffset + headerSize) % alignment).toInt()
         val pad = if (rem == 0) 0 else (alignment - rem)
 
         val entry = ZipEntry(entryName).apply {
@@ -291,6 +310,5 @@ object ApkRecompilerPipeline {
         zos.putNextEntry(entry)
         zos.write(data)
         zos.closeEntry()
-        return approxOffset + headerSize + pad + data.size
     }
 }
