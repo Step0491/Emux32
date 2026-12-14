@@ -818,7 +818,7 @@ EmuxRet2 invokeGuestWithState(void* hostFn, uint64_t a0, uint64_t a1, uint64_t a
         : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x19), "+r"(x28)
         : [fn] "r"(x16)
         : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
-          "x14", "x15", "x17", "x30", "memory", "cc"
+          "x14", "x15", "x17", "x20", "x30", "memory", "cc"
     );
     ret.r0 = x0;
     ret.r1 = x1;

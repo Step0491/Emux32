@@ -65,11 +65,11 @@ object AxmlManifestPatcher {
 
                         when (resId) {
                             ATTR_TARGET_SDK_VERSION -> {
-                                if ((dataType == TYPE_INT_DEC || dataType == TYPE_INT_HEX) && dataVal < 28) {
+                                if ((dataType == TYPE_INT_DEC || dataType == TYPE_INT_HEX) && dataVal < 30) {
                                     buf.putInt(aPos + 8, -1) // rawValue = null
                                     buf.put(aPos + 15, TYPE_INT_DEC.toByte())
-                                    buf.putInt(aPos + 16, 28)
-                                    EmuxLogger.i(TAG, "Patched targetSdkVersion: $dataVal -> 28")
+                                    buf.putInt(aPos + 16, 30)
+                                    EmuxLogger.i(TAG, "Patched targetSdkVersion: $dataVal -> 30")
                                 }
                             }
                             ATTR_MIN_SDK_VERSION -> {

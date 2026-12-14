@@ -72,6 +72,7 @@ private:
     void emitU32(uint32_t insn);
     void patchU32(size_t byteOffset, uint32_t insn);
     void emitGotCall(uint32_t gotSlot);
+    void emitShiftedGotCall(uint32_t gotSlot, bool passGuestSp = true);
     void emitModuleInitStub();
     void emitExportTrampoline(size_t byteOffset, uint32_t targetTextOffset, uint32_t exportKind);
 

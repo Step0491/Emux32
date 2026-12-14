@@ -47,8 +47,13 @@ void A64Emitter::patchU32(size_t byteOffset, uint32_t insn) {
 }
 
 void A64Emitter::emitGotCall(uint32_t gotSlot) {
-    // Preserve X29/X30 across shim call so leaf functions & BX tail calls never lose host LR
+    // Preserve X29/X30 AND guest callee-saved regs R6..R12 (X6..X12) across AAPCS64 C++ shim calls.
+    // Note: use X17 (kScratch1) instead of XZR as second load target in LDP (LDP with XZR is invalid on A64).
     emitStpPre64(29, kHostLr, kHostSp, -16);
+    emitStpPre64(6, 7, kHostSp, -16);
+    emitStpPre64(8, 9, kHostSp, -16);
+    emitStpPre64(10, 11, kHostSp, -16);
+    emitStpPre64(12, kScratch1, kHostSp, -16);
     TextPatchSite ps{};
     ps.textByteOffset = static_cast<uint32_t>(code_.size());
     ps.kind = TextPatchKind::GotLoadX16;
@@ -57,7 +62,26 @@ void A64Emitter::emitGotCall(uint32_t gotSlot) {
     emitNop(); // ADRP X16, gotSlotPage
     emitNop(); // LDR X16, [X16, #gotSlotOff]
     emitBlr(kScratch0);
+    emitLdpPost64(12, kScratch1, kHostSp, 16);
+    emitLdpPost64(10, 11, kHostSp, 16);
+    emitLdpPost64(8, 9, kHostSp, 16);
+    emitLdpPost64(6, 7, kHostSp, 16);
     emitLdpPost64(29, kHostLr, kHostSp, 16);
+}
+
+void A64Emitter::emitShiftedGotCall(uint32_t gotSlot, bool passGuestSp) {
+    // Save guest R4/R5 (X4/X5) BEFORE overwriting X4=X3 and W5=W19 for AAPCS64 5th/6th arguments.
+    emitStpPre64(4, 5, kHostSp, -16);
+    emitMovReg64(4, 3);
+    emitMovReg64(3, 2);
+    emitMovReg64(2, 1);
+    emitMovReg64(1, 0);
+    emitMovReg32(0, kScratch1);
+    if (passGuestSp) {
+        emitMovReg32(5, kGuestSp);
+    }
+    emitGotCall(gotSlot);
+    emitLdpPost64(4, 5, kHostSp, 16);
 }
 
 void A64Emitter::emitModuleInitStub() {
@@ -541,13 +565,7 @@ void A64Emitter::translateInsn(const A32Insn& insn, const Elf32Image& image, A64
                     emitRet(kHostLr);
                 } else if (!insn.hasImm) {
                     emitMovReg32(kScratch1, rm);
-                    emitMovReg64(4, 3);
-                    emitMovReg64(3, 2);
-                    emitMovReg64(2, 1);
-                    emitMovReg64(1, 0);
-                    emitMovReg32(0, kScratch1);
-                    emitMovReg32(5, kGuestSp);
-                    emitGotCall(kGotDispatchIndirect);
+                    emitShiftedGotCall(kGotDispatchIndirect);
                     emitRet(kHostLr);
                 } else {
                     emitNop();
@@ -819,6 +837,7 @@ void A64Emitter::translateInsn(const A32Insn& insn, const Elf32Image& image, A64
             if (pltIt != image.pltStubMap.end()) {
                 // Direct PLT external call: marshal (symName, a0, a1, a2, a3, guestSp) -> emux_shim_call_import
                 uint32_t impIdx = internImportName(pltIt->second);
+                emitStpPre64(4, 5, kHostSp, -16);
                 emitMovReg64(4, 3);
                 emitMovReg64(3, 2);
                 emitMovReg64(2, 1);
@@ -828,6 +847,7 @@ void A64Emitter::translateInsn(const A32Insn& insn, const Elf32Image& image, A64
                 emitNop();
                 emitNop();
                 emitGotCall(kGotCallImport);
+                emitLdpPost64(4, 5, kHostSp, 16);
                 stats.pltCallsResolved++;
                 break;
             }
@@ -866,34 +886,18 @@ void A64Emitter::translateInsn(const A32Insn& insn, const Elf32Image& image, A64
             } else {
                 // Tail/indirect branch via shim lookup
                 emitMovReg32(kScratch1, rm);
-                emitMovReg64(4, 3);
-                emitMovReg64(3, 2);
-                emitMovReg64(2, 1);
-                emitMovReg64(1, 0);
-                emitMovReg32(0, kScratch1);
-                emitMovReg32(5, kGuestSp);
-                emitGotCall(kGotDispatchIndirect);
+                emitShiftedGotCall(kGotDispatchIndirect);
                 emitRet(kHostLr);
             }
             break;
         case A32Op::BlxReg:
             // Indirect call: W17 = targetGuestAddr, shift args X0..X3 -> X1..X4, W5 = guestSp
             emitMovReg32(kScratch1, rm);
-            emitMovReg64(4, 3);
-            emitMovReg64(3, 2);
-            emitMovReg64(2, 1);
-            emitMovReg64(1, 0);
-            emitMovReg32(0, kScratch1);
-            emitMovReg32(5, kGuestSp);
-            emitGotCall(kGotDispatchIndirect);
+            emitShiftedGotCall(kGotDispatchIndirect);
             break;
         case A32Op::Svc:
-            emitMovReg64(4, 3);
-            emitMovReg64(3, 2);
-            emitMovReg64(2, 1);
-            emitMovReg64(1, 0);
-            emitMovReg32(0, 7); // ARM32 EABI syscall number in R7
-            emitGotCall(kGotSyscall);
+            emitMovReg32(kScratch1, 7); // ARM32 EABI syscall number in R7
+            emitShiftedGotCall(kGotSyscall, false);
             break;
         case A32Op::Tbb:
         case A32Op::Tbh: {
