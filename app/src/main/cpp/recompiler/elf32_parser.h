@@ -71,6 +71,8 @@ struct Elf32Image {
     std::vector<uint32_t> initArray;
     uint32_t finiFunc{0};
     std::vector<uint32_t> finiArray;
+    uint32_t exidxVaddr{0};
+    uint32_t exidxCount{0};
 
     bool readU32(uint32_t vaddr, uint32_t& out) const;
     bool readU16(uint32_t vaddr, uint16_t& out) const;

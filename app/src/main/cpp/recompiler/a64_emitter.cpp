@@ -837,6 +837,10 @@ void A64Emitter::translateInsn(const A32Insn& insn, const Elf32Image& image, A64
             pb.isLink = (insn.op == A32Op::Bl || insn.op == A32Op::BlxImm);
             pb.isCond = (insn.op == A32Op::B && insn.cond < 14);
             pb.condOrReg = insn.cond;
+            if (pb.isLink) {
+                emitMovImm32(kGuestLr, (insn.pc + insn.size) | (insn.isThumb ? 1u : 0u));
+                pb.a64ByteOffset = code_.size();
+            }
             pendingBranches_.push_back(pb);
             if (pb.isLink) emitBl(0);
             else if (pb.isCond) emitBCond(insn.cond, 0);

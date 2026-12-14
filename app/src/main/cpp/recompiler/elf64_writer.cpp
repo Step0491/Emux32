@@ -396,6 +396,8 @@ bool Elf64Writer::writeSharedLibrary(
     desc.initFuncArray = guestInitOff;
     desc.initFuncCount = guestInitFuncs.size();
     desc.dynstrBase = dynstrOff;
+    desc.exidxVaddr = sourceImage.exidxVaddr;
+    desc.exidxCount = sourceImage.exidxCount;
     std::memcpy(outBuf.data() + moduleDescOff, &desc, sizeof(desc));
 
     if (!emitted.lookupTable.empty()) {

@@ -172,6 +172,9 @@ bool Elf32Parser::parseMemory(const uint8_t* data, size_t size, const std::strin
             }
         } else if (ph.p_type == PT_DYNAMIC) {
             dynPhdr = &ph;
+        } else if (ph.p_type == 0x70000001u /* PT_ARM_EXIDX */) {
+            outImage.exidxVaddr = ph.p_vaddr + bias;
+            outImage.exidxCount = ph.p_memsz / 8u;
         }
     }
 

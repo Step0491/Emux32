@@ -36,6 +36,8 @@ struct EmuxModuleDesc {
     uint64_t initFuncArray;
     uint64_t initFuncCount;
     uint64_t dynstrBase;
+    uint64_t exidxVaddr;
+    uint64_t exidxCount;
 };
 
 } // namespace emux

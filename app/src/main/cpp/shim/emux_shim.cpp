@@ -96,6 +96,10 @@ struct RegisteredModule {
     const emux::EmuxGuestToA64* table{nullptr};
     uint64_t count{0};
     uint8_t* textBase{nullptr};
+    uint32_t guestMinVaddr{0};
+    uint32_t guestMaxVaddr{0};
+    uint32_t exidxVaddr{0};
+    uint32_t exidxCount{0};
 };
 
 struct DynamicJitBlock {
@@ -2507,7 +2511,11 @@ void emux_shim_init_module(const emux::EmuxModuleDesc* desc) {
         g_modules.push_back(RegisteredModule{
             reinterpret_cast<const emux::EmuxGuestToA64*>(desc->lookupTable),
             desc->lookupCount,
-            reinterpret_cast<uint8_t*>(desc->textBase)
+            reinterpret_cast<uint8_t*>(desc->textBase),
+            static_cast<uint32_t>(desc->guestMinVaddr),
+            static_cast<uint32_t>(desc->guestMinVaddr + desc->guestImageSize),
+            static_cast<uint32_t>(desc->exidxVaddr),
+            static_cast<uint32_t>(desc->exidxCount)
         });
 
         const char* dynstr = reinterpret_cast<const char*>(desc->dynstrBase);
@@ -3497,6 +3505,25 @@ EmuxRet2 emux_shim_call_import(
             }
         }
         return ret1(h ? static_cast<uint64_t>(dlclose(h)) : 0);
+    }
+    if (std::strcmp(symName, "dl_unwind_find_exidx") == 0 || std::strcmp(symName, "__gnu_Unwind_Find_exidx") == 0) {
+        uint32_t pc = static_cast<uint32_t>(a0);
+        uint32_t exidx = 0;
+        uint32_t count = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_moduleMutex);
+            for (const auto& mod : g_modules) {
+                if (mod.exidxVaddr != 0 && pc >= mod.guestMinVaddr && pc < mod.guestMaxVaddr) {
+                    exidx = mod.exidxVaddr;
+                    count = mod.exidxCount;
+                    break;
+                }
+            }
+        }
+        if (isGuestPtr(a1) && g_guestArenaBase) {
+            std::memcpy(g_guestArenaBase + static_cast<uint32_t>(a1), &count, 4);
+        }
+        return ret1(exidx);
     }
     if (std::strcmp(symName, "dlsym") == 0 || std::strcmp(symName, "eglGetProcAddress") == 0) {
         const char* targetSym = reinterpret_cast<const char*>(guestToHost(std::strcmp(symName, "dlsym") == 0 ? a1 : a0));
