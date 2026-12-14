@@ -181,6 +181,69 @@ bool tryDecodeVfp32(uint32_t word, A32Insn& insn) {
     return false;
 }
 
+bool tryDecodeNeon32(uint32_t word, A32Insn& insn) {
+    // NEON Data Processing: 0xF2000000..0xF3FFFFFF (ARM) or 0xEF000000..0xEFFFFFFF (Thumb-2)
+    uint32_t top8 = word >> 24;
+    if (top8 == 0xF2u || top8 == 0xF3u || top8 == 0xEFu || top8 == 0xFFu) {
+        uint32_t u = (word >> 24) & 1u;
+        uint32_t size = (word >> 20) & 3u;
+        uint32_t opc = (word >> 8) & 0xFu;
+        uint32_t bit4 = (word >> 4) & 1u;
+        bool q = ((word >> 6) & 1u) != 0;
+
+        uint8_t vd = decodeVfpReg((word >> 12) & 0xFu, (word >> 22) & 1u, true);
+        uint8_t vn = decodeVfpReg((word >> 16) & 0xFu, (word >> 7) & 1u, true);
+        uint8_t vm = decodeVfpReg(word & 0xFu, (word >> 5) & 1u, true);
+
+        insn.isQuad = q;
+        insn.vd = q ? static_cast<uint8_t>(vd >> 1) : vd;
+        insn.vn = q ? static_cast<uint8_t>(vn >> 1) : vn;
+        insn.vm = q ? static_cast<uint8_t>(vm >> 1) : vm;
+        insn.vecElemSize = static_cast<uint8_t>(size);
+
+        if (opc == 8 && bit4 == 0 && size < 3) {
+            insn.op = u ? A32Op::VsubVec : A32Op::VaddVec;
+            insn.isVecFloat = false;
+            return true;
+        }
+        if (opc == 9 && bit4 == 1 && u == 0 && size < 3) {
+            insn.op = A32Op::VmulVec;
+            insn.isVecFloat = false;
+            return true;
+        }
+        if (opc == 13 && bit4 == 0 && u == 0 && (size == 0 || size == 2)) {
+            insn.op = (size == 2) ? A32Op::VsubVec : A32Op::VaddVec;
+            insn.isVecFloat = true;
+            insn.vecElemSize = 2;
+            return true;
+        }
+        if (opc == 13 && bit4 == 1 && u == 1 && size == 0) {
+            insn.op = A32Op::VmulVec;
+            insn.isVecFloat = true;
+            insn.vecElemSize = 2;
+            return true;
+        }
+    }
+
+    // NEON VLD1 / VST1 (ARM 0xF4xx / Thumb-2 0xF9xx)
+    if ((word & 0xFF100000u) == 0xF4000000u || (word & 0xFF100000u) == 0xF9000000u ||
+        (word & 0xFF100000u) == 0xF4200000u || (word & 0xFF100000u) == 0xF9200000u) {
+        bool load = ((word >> 21) & 1u) != 0;
+        uint32_t type = (word >> 8) & 0xFu;
+        if (type == 7 || type == 10 || type == 6 || type == 2) {
+            insn.op = load ? A32Op::Vld1 : A32Op::Vst1;
+            insn.rn = static_cast<uint8_t>((word >> 16) & 0xFu);
+            insn.rm = static_cast<uint8_t>(word & 0xFu);
+            insn.vd = decodeVfpReg((word >> 12) & 0xFu, (word >> 22) & 1u, true);
+            insn.vecElemSize = static_cast<uint8_t>((word >> 6) & 3u);
+            insn.vfpCount = (type == 7) ? 1 : (type == 10 ? 2 : (type == 6 ? 3 : 4));
+            insn.writeBack = (insn.rm != 15);
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 A32Insn Arm32Decoder::decodeArm(uint32_t pc, uint32_t word) {
@@ -197,6 +260,10 @@ A32Insn Arm32Decoder::decodeArm(uint32_t pc, uint32_t word) {
     }
 
     if (insn.cond == 0xF) {
+        if (tryDecodeNeon32(word, insn)) {
+            insn.cond = 14;
+            return insn;
+        }
         if ((word & 0x0E000000u) == 0x0A000000u) {
             insn.op = A32Op::BlxImm;
             int32_t imm24 = signExtend(word & 0x00FFFFFFu, 24);
@@ -428,9 +495,14 @@ A32Insn Arm32Decoder::decodeThumb(uint32_t pc, const uint8_t* ptr, size_t maxByt
         uint32_t word32 = (static_cast<uint32_t>(hw1) << 16) | hw2;
         insn.raw = word32;
 
-        // VFP / Coprocessor in Thumb-2 shares same encoding space under 0xEC..0xEF
+        // VFP / NEON in Thumb-2
         if ((hw1 & 0xEC00u) == 0xEC00u && tryDecodeVfp32(word32, insn)) {
             return insn;
+        }
+        if ((hw1 & 0xEF00u) == 0xEF00u || (hw1 & 0xFF00u) == 0xF900u) {
+            if (tryDecodeNeon32(word32, insn)) {
+                return insn;
+            }
         }
 
         // Thumb-2 BL / BLX / B.W

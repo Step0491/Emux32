@@ -14,6 +14,9 @@ constexpr uint8_t kGuestLr  = 20; // W20 (R14)
 constexpr uint8_t kArenaReg = 28; // X28 (32-bit guest arena base)
 constexpr uint8_t kHostSp   = 31; // SP
 constexpr uint8_t kHostLr   = 30; // X30
+
+constexpr size_t kInitStubBytes = 32u;
+constexpr size_t kTrampolineBytes = 80u;
 } // namespace
 
 uint8_t A64Emitter::mapReg(uint8_t guestReg) {
@@ -21,6 +24,15 @@ uint8_t A64Emitter::mapReg(uint8_t guestReg) {
     if (guestReg == 13) return kGuestSp;
     if (guestReg == 14) return kGuestLr;
     return kScratch0;
+}
+
+uint32_t A64Emitter::internImportName(const std::string& name) {
+    auto it = importNameIndex_.find(name);
+    if (it != importNameIndex_.end()) return it->second;
+    uint32_t idx = static_cast<uint32_t>(importNames_.size());
+    importNameIndex_[name] = idx;
+    importNames_.push_back(name);
+    return idx;
 }
 
 void A64Emitter::emitU32(uint32_t insn) {
@@ -33,6 +45,72 @@ void A64Emitter::patchU32(size_t byteOffset, uint32_t insn) {
     if (byteOffset + 4 <= code_.size()) {
         std::memcpy(code_.data() + byteOffset, &insn, 4);
     }
+}
+
+void A64Emitter::emitGotCall(uint32_t gotSlot) {
+    TextPatchSite ps{};
+    ps.textByteOffset = static_cast<uint32_t>(code_.size());
+    ps.kind = TextPatchKind::GotLoadX16;
+    ps.index = gotSlot;
+    patchSites_.push_back(ps);
+    emitNop(); // ADRP X16, gotSlotPage
+    emitNop(); // LDR X16, [X16, #gotSlotOff]
+    emitBlr(kScratch0);
+}
+
+void A64Emitter::emitModuleInitStub() {
+    // 0x00: STP X29, X30, [SP, #-16]!
+    emitStpPre64(29, kHostLr, kHostSp, -16);
+    // 0x04..0x08: ADRP X0, moduleDesc; ADD X0, X0, #off
+    TextPatchSite descPs{};
+    descPs.textByteOffset = static_cast<uint32_t>(code_.size());
+    descPs.kind = TextPatchKind::ModuleDescAddrX0;
+    descPs.index = 0;
+    patchSites_.push_back(descPs);
+    emitNop();
+    emitNop();
+    // 0x0C..0x14: call emux_shim_init_module(X0)
+    emitGotCall(kGotInitModule);
+    // 0x18: LDP X29, X30, [SP], #16
+    emitLdpPost64(29, kHostLr, kHostSp, 16);
+    // 0x1C: RET
+    emitRet(kHostLr);
+}
+
+void A64Emitter::emitExportTrampoline(size_t off, uint32_t targetTextOffset) {
+    // 20 instructions = 80 bytes: preserves X19..X28, saves X0..X3, loads X28 & W19, calls recompiled fn
+    patchU32(off + 0x00, 0xA9BA7BFDu); // STP X29, X30, [SP, #-96]!
+    patchU32(off + 0x04, 0xA90153F3u); // STP X19, X20, [SP, #16]
+    patchU32(off + 0x08, 0xA90273FBu); // STP X27, X28, [SP, #32]
+    patchU32(off + 0x0C, 0xA90307E0u); // STP X0, X1, [SP, #48]
+    patchU32(off + 0x10, 0xA9040FE2u); // STP X2, X3, [SP, #64]
+
+    patchSites_.push_back({static_cast<uint32_t>(off + 0x14), TextPatchKind::GotLoadX16, kGotGetArena});
+    patchU32(off + 0x14, 0xD503201Fu); // ADRP X16
+    patchU32(off + 0x18, 0xD503201Fu); // LDR X16
+    patchU32(off + 0x1C, 0xD63F0200u); // BLR X16
+    patchU32(off + 0x20, 0xAA0003FCu); // MOV X28, X0
+
+    patchSites_.push_back({static_cast<uint32_t>(off + 0x24), TextPatchKind::GotLoadX16, kGotGetThreadSp});
+    patchU32(off + 0x24, 0xD503201Fu); // ADRP X16
+    patchU32(off + 0x28, 0xD503201Fu); // LDR X16
+    patchU32(off + 0x2C, 0xD63F0200u); // BLR X16
+    patchU32(off + 0x30, 0x2A0003F3u); // MOV W19, W0
+
+    patchU32(off + 0x34, 0xA94307E0u); // LDP X0, X1, [SP, #48]
+    patchU32(off + 0x38, 0xA9440FE2u); // LDP X2, X3, [SP, #64]
+
+    if (targetTextOffset != UINT32_MAX) {
+        int32_t blWords = static_cast<int32_t>(targetTextOffset - (off + 0x3C)) / 4;
+        patchU32(off + 0x3C, 0x94000000u | (static_cast<uint32_t>(blWords) & 0x03FFFFFFu));
+    } else {
+        patchU32(off + 0x3C, 0x52800000u); // MOV W0, #0
+    }
+
+    patchU32(off + 0x40, 0xA94273FBu); // LDP X27, X28, [SP, #32]
+    patchU32(off + 0x44, 0xA94153F3u); // LDP X19, X20, [SP, #16]
+    patchU32(off + 0x48, 0xA8C67BFDu); // LDP X29, X30, [SP], #96
+    patchU32(off + 0x4C, 0xD65F03C0u); // RET
 }
 
 void A64Emitter::emitNop() { emitU32(0xD503201Fu); }
@@ -57,6 +135,10 @@ void A64Emitter::emitMovImm32(uint8_t rd, uint32_t val) {
 
 void A64Emitter::emitMovReg32(uint8_t rd, uint8_t rm) {
     emitU32(0x2A0003E0u | ((rm & 31u) << 16) | (rd & 31u));
+}
+
+void A64Emitter::emitMovReg64(uint8_t rd, uint8_t rm) {
+    emitU32(0xAA0003E0u | ((rm & 31u) << 16) | (rd & 31u));
 }
 
 void A64Emitter::emitAddImm32(uint8_t rd, uint8_t rn, uint16_t imm12, bool setFlags) {
@@ -130,21 +212,10 @@ void A64Emitter::emitSdiv32(uint8_t rd, uint8_t rn, uint8_t rm) {
     emitU32(0x1AC00C00u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
 }
 
-void A64Emitter::emitClz32(uint8_t rd, uint8_t rn) {
-    emitU32(0x5AC01000u | ((rn & 31u) << 5) | (rd & 31u));
-}
-
-void A64Emitter::emitRev32(uint8_t rd, uint8_t rn) {
-    emitU32(0x5AC00800u | ((rn & 31u) << 5) | (rd & 31u));
-}
-
-void A64Emitter::emitRev16_32(uint8_t rd, uint8_t rn) {
-    emitU32(0x5AC00400u | ((rn & 31u) << 5) | (rd & 31u));
-}
-
-void A64Emitter::emitRbit32(uint8_t rd, uint8_t rn) {
-    emitU32(0x5AC00000u | ((rn & 31u) << 5) | (rd & 31u));
-}
+void A64Emitter::emitClz32(uint8_t rd, uint8_t rn) { emitU32(0x5AC01000u | ((rn & 31u) << 5) | (rd & 31u)); }
+void A64Emitter::emitRev32(uint8_t rd, uint8_t rn) { emitU32(0x5AC00800u | ((rn & 31u) << 5) | (rd & 31u)); }
+void A64Emitter::emitRev16_32(uint8_t rd, uint8_t rn) { emitU32(0x5AC00400u | ((rn & 31u) << 5) | (rd & 31u)); }
+void A64Emitter::emitRbit32(uint8_t rd, uint8_t rn) { emitU32(0x5AC00000u | ((rn & 31u) << 5) | (rd & 31u)); }
 
 void A64Emitter::emitUbfm32(uint8_t rd, uint8_t rn, uint8_t immr, uint8_t imms) {
     emitU32(0x53000000u | ((immr & 31u) << 16) | ((imms & 31u) << 10) | ((rn & 31u) << 5) | (rd & 31u));
@@ -156,10 +227,7 @@ void A64Emitter::emitSbfm32(uint8_t rd, uint8_t rn, uint8_t immr, uint8_t imms) 
 
 void A64Emitter::emitLslImm32(uint8_t rd, uint8_t rn, uint8_t shift) {
     shift &= 31u;
-    if (shift == 0) {
-        emitMovReg32(rd, rn);
-        return;
-    }
+    if (shift == 0) { emitMovReg32(rd, rn); return; }
     emitUbfm32(rd, rn, static_cast<uint8_t>(32u - shift), static_cast<uint8_t>(31u - shift));
 }
 
@@ -173,11 +241,7 @@ void A64Emitter::emitAsrImm32(uint8_t rd, uint8_t rn, uint8_t shift) {
 
 void A64Emitter::emitRorImm32(uint8_t rd, uint8_t rn, uint8_t shift) {
     shift &= 31u;
-    if (shift == 0) {
-        emitMovReg32(rd, rn);
-        return;
-    }
-    // EXTR Wd, Wn, Wn, #shift
+    if (shift == 0) { emitMovReg32(rd, rn); return; }
     emitU32(0x13800000u | ((rn & 31u) << 16) | (shift << 10) | ((rn & 31u) << 5) | (rd & 31u));
 }
 
@@ -191,13 +255,11 @@ void A64Emitter::emitComputeGuestAddr(
     bool preIndex
 ) {
     uint8_t rn = mapReg(guestRn);
-    // ADD X16, X28, W_rn, UXTW  (0x8B204000 | (rn << 16) | (28 << 5) | 16)
     emitU32(0x8B204000u | ((rn & 31u) << 16) | (kArenaReg << 5) | kScratch0);
 
     if (regOffset) {
         uint8_t rm = mapReg(guestRm);
         uint32_t s = shiftAmt & 7u;
-        // ADD/SUB X16, X16, W_rm, UXTW #s
         uint32_t op = addOffset ? 0x8B204000u : 0xCB204000u;
         emitU32(op | ((rm & 31u) << 16) | (s << 10) | (kScratch0 << 5) | kScratch0);
     } else if (preIndex && imm != 0) {
@@ -213,13 +275,11 @@ void A64Emitter::emitComputeGuestAddr(
 }
 
 void A64Emitter::emitLdrU32Off(uint8_t rt, uint8_t rn, uint32_t imm12Scaled) {
-    uint32_t idx = (imm12Scaled >> 2) & 0xFFFu;
-    emitU32(0xB9400000u | (idx << 10) | ((rn & 31u) << 5) | (rt & 31u));
+    emitU32(0xB9400000u | (((imm12Scaled >> 2) & 0xFFFu) << 10) | ((rn & 31u) << 5) | (rt & 31u));
 }
 
 void A64Emitter::emitStrU32Off(uint8_t rt, uint8_t rn, uint32_t imm12Scaled) {
-    uint32_t idx = (imm12Scaled >> 2) & 0xFFFu;
-    emitU32(0xB9000000u | (idx << 10) | ((rn & 31u) << 5) | (rt & 31u));
+    emitU32(0xB9000000u | (((imm12Scaled >> 2) & 0xFFFu) << 10) | ((rn & 31u) << 5) | (rt & 31u));
 }
 
 void A64Emitter::emitLdrbU32Off(uint8_t rt, uint8_t rn, uint32_t imm12) {
@@ -231,13 +291,11 @@ void A64Emitter::emitStrbU32Off(uint8_t rt, uint8_t rn, uint32_t imm12) {
 }
 
 void A64Emitter::emitLdrhU32Off(uint8_t rt, uint8_t rn, uint32_t imm12Scaled) {
-    uint32_t idx = (imm12Scaled >> 1) & 0xFFFu;
-    emitU32(0x79400000u | (idx << 10) | ((rn & 31u) << 5) | (rt & 31u));
+    emitU32(0x79400000u | (((imm12Scaled >> 1) & 0xFFFu) << 10) | ((rn & 31u) << 5) | (rt & 31u));
 }
 
 void A64Emitter::emitStrhU32Off(uint8_t rt, uint8_t rn, uint32_t imm12Scaled) {
-    uint32_t idx = (imm12Scaled >> 1) & 0xFFFu;
-    emitU32(0x79000000u | (idx << 10) | ((rn & 31u) << 5) | (rt & 31u));
+    emitU32(0x79000000u | (((imm12Scaled >> 1) & 0xFFFu) << 10) | ((rn & 31u) << 5) | (rt & 31u));
 }
 
 void A64Emitter::emitLdrsbU32Off(uint8_t rt, uint8_t rn, uint32_t imm12) {
@@ -245,14 +303,11 @@ void A64Emitter::emitLdrsbU32Off(uint8_t rt, uint8_t rn, uint32_t imm12) {
 }
 
 void A64Emitter::emitLdrshU32Off(uint8_t rt, uint8_t rn, uint32_t imm12Scaled) {
-    uint32_t idx = (imm12Scaled >> 1) & 0xFFFu;
-    emitU32(0x79C00000u | (idx << 10) | ((rn & 31u) << 5) | (rt & 31u));
+    emitU32(0x79C00000u | (((imm12Scaled >> 1) & 0xFFFu) << 10) | ((rn & 31u) << 5) | (rt & 31u));
 }
 
-// VFP / NEON emitters
 void A64Emitter::emitFmovReg(uint8_t vd, uint8_t vn, bool isDouble) {
-    uint32_t base = isDouble ? 0x1E604000u : 0x1E204000u;
-    emitU32(base | ((vn & 31u) << 5) | (vd & 31u));
+    emitU32((isDouble ? 0x1E604000u : 0x1E204000u) | ((vn & 31u) << 5) | (vd & 31u));
 }
 
 void A64Emitter::emitFmovCoreToSingle(uint8_t sd, uint8_t wn) {
@@ -264,23 +319,19 @@ void A64Emitter::emitFmovSingleToCore(uint8_t wd, uint8_t sn) {
 }
 
 void A64Emitter::emitFadd(uint8_t vd, uint8_t vn, uint8_t vm, bool isDouble) {
-    uint32_t base = isDouble ? 0x1E602800u : 0x1E202800u;
-    emitU32(base | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+    emitU32((isDouble ? 0x1E602800u : 0x1E202800u) | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
 }
 
 void A64Emitter::emitFsub(uint8_t vd, uint8_t vn, uint8_t vm, bool isDouble) {
-    uint32_t base = isDouble ? 0x1E603800u : 0x1E203800u;
-    emitU32(base | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+    emitU32((isDouble ? 0x1E603800u : 0x1E203800u) | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
 }
 
 void A64Emitter::emitFmul(uint8_t vd, uint8_t vn, uint8_t vm, bool isDouble) {
-    uint32_t base = isDouble ? 0x1E600800u : 0x1E200800u;
-    emitU32(base | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+    emitU32((isDouble ? 0x1E600800u : 0x1E200800u) | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
 }
 
 void A64Emitter::emitFdiv(uint8_t vd, uint8_t vn, uint8_t vm, bool isDouble) {
-    uint32_t base = isDouble ? 0x1E601800u : 0x1E201800u;
-    emitU32(base | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+    emitU32((isDouble ? 0x1E601800u : 0x1E201800u) | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
 }
 
 void A64Emitter::emitFmadd32(uint8_t sd, uint8_t sn, uint8_t sm, uint8_t sa) {
@@ -288,51 +339,45 @@ void A64Emitter::emitFmadd32(uint8_t sd, uint8_t sn, uint8_t sm, uint8_t sa) {
 }
 
 void A64Emitter::emitFabs(uint8_t vd, uint8_t vn, bool isDouble) {
-    uint32_t base = isDouble ? 0x1E60C000u : 0x1E20C000u;
-    emitU32(base | ((vn & 31u) << 5) | (vd & 31u));
+    emitU32((isDouble ? 0x1E60C000u : 0x1E20C000u) | ((vn & 31u) << 5) | (vd & 31u));
 }
 
 void A64Emitter::emitFneg(uint8_t vd, uint8_t vn, bool isDouble) {
-    uint32_t base = isDouble ? 0x1E614000u : 0x1E214000u;
-    emitU32(base | ((vn & 31u) << 5) | (vd & 31u));
+    emitU32((isDouble ? 0x1E614000u : 0x1E214000u) | ((vn & 31u) << 5) | (vd & 31u));
 }
 
 void A64Emitter::emitFsqrt(uint8_t vd, uint8_t vn, bool isDouble) {
-    uint32_t base = isDouble ? 0x1E61C000u : 0x1E21C000u;
-    emitU32(base | ((vn & 31u) << 5) | (vd & 31u));
+    emitU32((isDouble ? 0x1E61C000u : 0x1E21C000u) | ((vn & 31u) << 5) | (vd & 31u));
 }
 
 void A64Emitter::emitFcmp(uint8_t vn, uint8_t vm, bool isDouble, bool withZero) {
     uint32_t base = isDouble ? 0x1E602000u : 0x1E202000u;
-    if (withZero) {
-        emitU32(base | 0x08u | ((vn & 31u) << 5));
-    } else {
-        emitU32(base | ((vm & 31u) << 16) | ((vn & 31u) << 5));
-    }
+    if (withZero) emitU32(base | 0x08u | ((vn & 31u) << 5));
+    else emitU32(base | ((vm & 31u) << 16) | ((vn & 31u) << 5));
 }
 
 void A64Emitter::emitFcvt(uint8_t vd, uint8_t vn, uint8_t vcvtOp) {
     switch (vcvtOp) {
-        case 0: // SCVTF Sd, Sn (via W16)
+        case 0:
             emitFmovSingleToCore(kScratch0, vn);
             emitU32(0x1E220000u | (kScratch0 << 5) | (vd & 31u));
             break;
-        case 1: // UCVTF Sd, Sn
+        case 1:
             emitFmovSingleToCore(kScratch0, vn);
             emitU32(0x1E230000u | (kScratch0 << 5) | (vd & 31u));
             break;
-        case 2: // FCVTZS W16, Sn -> Sd
+        case 2:
             emitU32(0x1E380000u | ((vn & 31u) << 5) | kScratch0);
             emitFmovCoreToSingle(vd, kScratch0);
             break;
-        case 3: // FCVTZU W16, Sn -> Sd
+        case 3:
             emitU32(0x1E390000u | ((vn & 31u) << 5) | kScratch0);
             emitFmovCoreToSingle(vd, kScratch0);
             break;
-        case 4: // FCVT Dd, Sn
+        case 4:
             emitU32(0x1E22C000u | ((vn & 31u) << 5) | (vd & 31u));
             break;
-        case 5: // FCVT Sd, Dn
+        case 5:
             emitU32(0x1E624000u | ((vn & 31u) << 5) | (vd & 31u));
             break;
         default:
@@ -342,35 +387,35 @@ void A64Emitter::emitFcvt(uint8_t vd, uint8_t vn, uint8_t vcvtOp) {
 }
 
 void A64Emitter::emitVldr(uint8_t vd, uint8_t rn, bool isDouble) {
-    uint32_t base = isDouble ? 0xFD400000u : 0xBD400000u;
-    emitU32(base | ((rn & 31u) << 5) | (vd & 31u));
+    emitU32((isDouble ? 0xFD400000u : 0xBD400000u) | ((rn & 31u) << 5) | (vd & 31u));
 }
 
 void A64Emitter::emitVstr(uint8_t vd, uint8_t rn, bool isDouble) {
-    uint32_t base = isDouble ? 0xFD000000u : 0xBD000000u;
-    emitU32(base | ((rn & 31u) << 5) | (vd & 31u));
+    emitU32((isDouble ? 0xFD000000u : 0xBD000000u) | ((rn & 31u) << 5) | (vd & 31u));
 }
 
-void A64Emitter::emitB(int32_t imm26Words) {
-    emitU32(0x14000000u | (static_cast<uint32_t>(imm26Words) & 0x03FFFFFFu));
+void A64Emitter::emitNeonVecOp(A32Op op, uint8_t vd, uint8_t vn, uint8_t vm, bool isQuad, bool isFloat, uint8_t elemSize) {
+    uint32_t q = isQuad ? (1u << 30) : 0u;
+    uint32_t sz = (elemSize & 3u) << 22;
+    uint32_t regs = ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u);
+    if (isFloat) {
+        if (op == A32Op::VaddVec) emitU32(0x0E20D400u | q | regs);       // FADD Vd.2S/4S
+        else if (op == A32Op::VsubVec) emitU32(0x0EA0D400u | q | regs);  // FSUB Vd.2S/4S
+        else if (op == A32Op::VmulVec) emitU32(0x2E20DC00u | q | regs);  // FMUL Vd.2S/4S
+        else emitNop();
+    } else {
+        if (op == A32Op::VaddVec) emitU32(0x0E208400u | q | sz | regs);       // ADD Vd
+        else if (op == A32Op::VsubVec) emitU32(0x2E208400u | q | sz | regs);  // SUB Vd
+        else if (op == A32Op::VmulVec) emitU32(0x0E209C00u | q | sz | regs);  // MUL Vd
+        else emitNop();
+    }
 }
 
-void A64Emitter::emitBl(int32_t imm26Words) {
-    emitU32(0x94000000u | (static_cast<uint32_t>(imm26Words) & 0x03FFFFFFu));
-}
-
-void A64Emitter::emitBCond(uint8_t cond, int32_t imm19Words) {
-    emitU32(0x54000000u | ((static_cast<uint32_t>(imm19Words) & 0x7FFFFu) << 5) | (cond & 0xFu));
-}
-
-void A64Emitter::emitCbz32(uint8_t rt, int32_t imm19Words) {
-    emitU32(0x34000000u | ((static_cast<uint32_t>(imm19Words) & 0x7FFFFu) << 5) | (rt & 31u));
-}
-
-void A64Emitter::emitCbnz32(uint8_t rt, int32_t imm19Words) {
-    emitU32(0x35000000u | ((static_cast<uint32_t>(imm19Words) & 0x7FFFFu) << 5) | (rt & 31u));
-}
-
+void A64Emitter::emitB(int32_t imm26Words) { emitU32(0x14000000u | (static_cast<uint32_t>(imm26Words) & 0x03FFFFFFu)); }
+void A64Emitter::emitBl(int32_t imm26Words) { emitU32(0x94000000u | (static_cast<uint32_t>(imm26Words) & 0x03FFFFFFu)); }
+void A64Emitter::emitBCond(uint8_t cond, int32_t imm19Words) { emitU32(0x54000000u | ((static_cast<uint32_t>(imm19Words) & 0x7FFFFu) << 5) | (cond & 0xFu)); }
+void A64Emitter::emitCbz32(uint8_t rt, int32_t imm19Words) { emitU32(0x34000000u | ((static_cast<uint32_t>(imm19Words) & 0x7FFFFu) << 5) | (rt & 31u)); }
+void A64Emitter::emitCbnz32(uint8_t rt, int32_t imm19Words) { emitU32(0x35000000u | ((static_cast<uint32_t>(imm19Words) & 0x7FFFFu) << 5) | (rt & 31u)); }
 void A64Emitter::emitBr(uint8_t rn) { emitU32(0xD61F0000u | ((rn & 31u) << 5)); }
 void A64Emitter::emitBlr(uint8_t rn) { emitU32(0xD63F0000u | ((rn & 31u) << 5)); }
 
@@ -519,7 +564,6 @@ void A64Emitter::translateInsn(const A32Insn& insn, const Elf32Image& image, A64
         case A32Op::Asr: emitAsrImm32(rd, rm, static_cast<uint8_t>(insn.imm)); break;
         case A32Op::Ror: emitRorImm32(rd, rm, static_cast<uint8_t>(insn.imm)); break;
 
-        // Memory (X28 Guest Arena)
         case A32Op::Ldr:
         case A32Op::Ldrb:
         case A32Op::Ldrh:
@@ -660,11 +704,44 @@ void A64Emitter::translateInsn(const A32Insn& insn, const Elf32Image& image, A64
                 emitAddImm32(kGuestSp, kGuestSp, insn.isDouble ? 8 : 4);
             }
             break;
+        case A32Op::VaddVec:
+        case A32Op::VsubVec:
+        case A32Op::VmulVec:
+            emitNeonVecOp(insn.op, insn.vd, insn.vn, insn.vm, insn.isQuad, insn.isVecFloat, insn.vecElemSize);
+            break;
+        case A32Op::Vld1:
+        case A32Op::Vst1:
+            emitComputeGuestAddr(insn.rn, false, 0, 0, true, 0, true);
+            for (uint8_t i = 0; i < insn.vfpCount; ++i) {
+                if (insn.op == A32Op::Vld1) emitVldr(static_cast<uint8_t>(insn.vd + i), kScratch0, true);
+                else emitVstr(static_cast<uint8_t>(insn.vd + i), kScratch0, true);
+                emitAddImm32(kScratch0, kScratch0, 8);
+            }
+            if (insn.writeBack) {
+                emitAddImm32(rn, rn, static_cast<uint16_t>(insn.vfpCount * 8u));
+            }
+            break;
 
-        // Branches
+        // Branches & External PLT / Indirect Calls
         case A32Op::B:
         case A32Op::Bl:
         case A32Op::BlxImm: {
+            auto pltIt = image.pltStubMap.find(insn.branchTarget & ~1u);
+            if (pltIt != image.pltStubMap.end()) {
+                // Direct PLT external call: marshal (symName, a0, a1, a2, a3, guestSp) -> emux_shim_call_import
+                uint32_t impIdx = internImportName(pltIt->second);
+                emitMovReg64(4, 3);
+                emitMovReg64(3, 2);
+                emitMovReg64(2, 1);
+                emitMovReg64(1, 0);
+                emitMovReg32(5, kGuestSp);
+                patchSites_.push_back({static_cast<uint32_t>(code_.size()), TextPatchKind::ImportStrAddrX0, impIdx});
+                emitNop();
+                emitNop();
+                emitGotCall(kGotCallImport);
+                stats.pltCallsResolved++;
+                break;
+            }
             PendingBranch pb{};
             pb.a64ByteOffset = code_.size();
             pb.guestTarget = insn.branchTarget;
@@ -691,13 +768,40 @@ void A64Emitter::translateInsn(const A32Insn& insn, const Elf32Image& image, A64
             break;
         }
         case A32Op::Bx:
-            if (insn.rm == 14) emitRet(kHostLr);
-            else emitBr(rm);
+            if (insn.rm == 14) {
+                emitRet(kHostLr);
+            } else {
+                // Tail/indirect branch via shim lookup
+                emitMovReg32(kScratch1, rm);
+                emitMovReg64(4, 3);
+                emitMovReg64(3, 2);
+                emitMovReg64(2, 1);
+                emitMovReg64(1, 0);
+                emitMovReg32(0, kScratch1);
+                emitMovReg32(5, kGuestSp);
+                emitGotCall(kGotDispatchIndirect);
+                emitRet(kHostLr);
+            }
             break;
         case A32Op::BlxReg:
-            emitBlr(rm);
+            // Indirect call: W17 = targetGuestAddr, shift args X0..X3 -> X1..X4, W5 = guestSp
+            emitMovReg32(kScratch1, rm);
+            emitMovReg64(4, 3);
+            emitMovReg64(3, 2);
+            emitMovReg64(2, 1);
+            emitMovReg64(1, 0);
+            emitMovReg32(0, kScratch1);
+            emitMovReg32(5, kGuestSp);
+            emitGotCall(kGotDispatchIndirect);
             break;
         case A32Op::Svc:
+            emitMovReg64(4, 3);
+            emitMovReg64(3, 2);
+            emitMovReg64(2, 1);
+            emitMovReg64(1, 0);
+            emitMovReg32(0, 7); // ARM32 EABI syscall number in R7
+            emitGotCall(kGotSyscall);
+            break;
         case A32Op::Tbb:
         case A32Op::Tbh:
         default:
@@ -720,6 +824,9 @@ A64EmitResult A64Emitter::emitFromElf32(const Elf32Image& image) {
     code_.clear();
     guestToA64Offset_.clear();
     pendingBranches_.clear();
+    patchSites_.clear();
+    importNameIndex_.clear();
+    importNames_.clear();
 
     A64EmitResult result{};
 
@@ -737,8 +844,13 @@ A64EmitResult A64Emitter::emitFromElf32(const Elf32Image& image) {
         }
     }
 
-    const size_t trampolineBytes = fnExports.size() * 16u;
-    code_.resize(trampolineBytes, 0);
+    // Layout .text:
+    // [0 .. 32): __emux_module_init()
+    // [32 .. 32 + N*80): export trampolines
+    result.moduleInitOffset = 0;
+    emitModuleInitStub();
+    const size_t trampBase = code_.size(); // 32
+    code_.resize(trampBase + fnExports.size() * kTrampolineBytes, 0);
 
     for (const auto& range : image.codeRanges) {
         const uint8_t* ptr = image.ptrAt(range.start, range.end - range.start);
@@ -775,21 +887,10 @@ A64EmitResult A64Emitter::emitFromElf32(const Elf32Image& image) {
 
     for (size_t i = 0; i < fnExports.size(); ++i) {
         const auto& exp = fnExports[i];
-        uint32_t trampOff = static_cast<uint32_t>(i * 16u);
-
+        uint32_t trampOff = static_cast<uint32_t>(trampBase + i * kTrampolineBytes);
         auto it = guestToA64Offset_.find(exp.address());
-        if (it != guestToA64Offset_.end()) {
-            patchU32(trampOff + 0, 0xA9BF7BFDu); // STP X29, X30, [SP, #-16]!
-            int32_t blWords = static_cast<int32_t>(it->second - (trampOff + 4)) / 4;
-            patchU32(trampOff + 4, 0x94000000u | (static_cast<uint32_t>(blWords) & 0x03FFFFFFu));
-            patchU32(trampOff + 8, 0xA8C17BFDu); // LDP X29, X30, [SP], #16
-            patchU32(trampOff + 12, 0xD65F03C0u); // RET
-        } else {
-            patchU32(trampOff + 0, 0x52800000u);
-            patchU32(trampOff + 4, 0xD65F03C0u);
-            patchU32(trampOff + 8, 0xD503201Fu);
-            patchU32(trampOff + 12, 0xD503201Fu);
-        }
+        uint32_t targetOff = (it != guestToA64Offset_.end()) ? it->second : UINT32_MAX;
+        emitExportTrampoline(trampOff, targetOff);
 
         RecompiledExport re{};
         re.name = exp.name;
@@ -799,7 +900,6 @@ A64EmitResult A64Emitter::emitFromElf32(const Elf32Image& image) {
         result.exports.push_back(std::move(re));
     }
 
-    // Build sorted Guest->A64 lookup table for indirect branch / RegisterNatives resolution
     result.lookupTable.reserve(guestToA64Offset_.size());
     for (const auto& kv : guestToA64Offset_) {
         result.lookupTable.push_back({kv.first, kv.second});
@@ -811,6 +911,8 @@ A64EmitResult A64Emitter::emitFromElf32(const Elf32Image& image) {
 
     result.stats.exportedFunctions = static_cast<uint32_t>(result.exports.size());
     result.textBytes = std::move(code_);
+    result.importNamesUsed = std::move(importNames_);
+    result.patchSites = std::move(patchSites_);
     return result;
 }
 

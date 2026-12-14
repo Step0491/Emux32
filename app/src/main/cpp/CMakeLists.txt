@@ -14,6 +14,12 @@ add_library(
     shim/emux_shim.cpp
 )
 
+target_include_directories(
+    emux_shim
+    PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/recompiler
+)
+
 target_link_libraries(
     emux_shim
     ${log-lib}

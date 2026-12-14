@@ -33,7 +33,7 @@ struct Elf32SymbolInfo {
 };
 
 struct Elf32RelocInfo {
-    uint32_t offset{0};    // Guest vaddr where relocation applies
+    uint32_t offset{0};    // Guest vaddr (rebased by guestBias)
     uint32_t type{0};      // R_ARM_*
     uint32_t symIndex{0};
     std::string symName;
@@ -43,6 +43,7 @@ struct Elf32Image {
     std::string path;
     uint16_t machine{0};
     uint16_t type{0};
+    uint32_t guestBias{0}; // Non-overlapping load bias in 512MB guest arena
     uint32_t entryPoint{0};
 
     uint32_t minVaddr{0};
@@ -57,8 +58,9 @@ struct Elf32Image {
 
     // Map from GOT/PLT slot vaddr -> imported symbol name
     std::unordered_map<uint32_t, std::string> importSlotMap;
+    // Map from PLT stub vaddr -> imported symbol name
+    std::unordered_map<uint32_t, std::string> pltStubMap;
 
-    // Executable code ranges [startVaddr, endVaddr)
     struct CodeRange {
         uint32_t start{0};
         uint32_t end{0};
@@ -77,11 +79,12 @@ struct Elf32Image {
 
 class Elf32Parser {
 public:
-    bool parseFile(const std::string& filePath, Elf32Image& outImage, std::string& outError);
-    bool parseMemory(const uint8_t* data, size_t size, const std::string& name, Elf32Image& outImage, std::string& outError);
+    bool parseFile(const std::string& filePath, uint32_t guestBias, Elf32Image& outImage, std::string& outError);
+    bool parseMemory(const uint8_t* data, size_t size, const std::string& name, uint32_t guestBias, Elf32Image& outImage, std::string& outError);
 
 private:
     const char* readDynString(const Elf32Image& img, uint32_t strtabVaddr, uint32_t strsz, uint32_t offset) const;
+    void detectPltStubs(Elf32Image& img, uint32_t pltStart, uint32_t pltEnd) const;
 };
 
 } // namespace emux::recompiler

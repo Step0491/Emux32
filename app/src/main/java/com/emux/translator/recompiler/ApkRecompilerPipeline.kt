@@ -146,6 +146,7 @@ object ApkRecompilerPipeline {
 
                 val totalLibs = targetEntries.size.coerceAtLeast(1)
                 val customShimDir = outputApk.parentFile?.parentFile?.let { File(it, "shims/arm64-v8a") }
+                var currentGuestBias = 0x01000000L
                 targetEntries.forEachIndexed { idx, entry ->
                     val libName = entry.name.substringAfterLast('/')
                     val pct = 0.10f + (idx.toFloat() / totalLibs) * 0.55f
@@ -160,7 +161,7 @@ object ApkRecompilerPipeline {
                     }
 
                     onProgress("Recompiling $libName (ARM32 -> AArch64)...", pct)
-                    EmuxLogger.i(TAG, "Recompiling $libName...")
+                    EmuxLogger.i(TAG, "Recompiling $libName at guestBias=0x${currentGuestBias.toString(16)}...")
 
                     val inSo = File(soTempInDir, libName)
                     val outSo = File(soTempOutDir, libName)
@@ -168,7 +169,11 @@ object ApkRecompilerPipeline {
                         FileOutputStream(inSo).use { output -> input.copyTo(output) }
                     }
 
-                    val stats = NativeRecompiler.recompileSharedLibrary(inSo.absolutePath, outSo.absolutePath)
+                    val stats = NativeRecompiler.recompileSharedLibrary(
+                        inSo.absolutePath,
+                        outSo.absolutePath,
+                        currentGuestBias
+                    )
                     recompiledStats.add(libName to stats)
                     if (!stats.success || !outSo.exists()) {
                         return ApkRecompileResult(
@@ -177,9 +182,11 @@ object ApkRecompilerPipeline {
                             errorMessage = "Failed to recompile $libName: ${stats.errorMessage}"
                         )
                     }
+                    // Align next library bias to 1MB boundary
+                    currentGuestBias = (stats.nextGuestBias + 0xFFFFFL) and -0x100000L
                     EmuxLogger.i(
                         TAG,
-                        "$libName -> AArch64 OK (decoded=${stats.decodedInsns}, translated=${stats.translatedInsns}, exports=${stats.exportedFunctions})"
+                        "$libName -> AArch64 OK (decoded=${stats.decodedInsns}, translated=${stats.translatedInsns}, plt=${stats.pltResolved}, exports=${stats.exportedFunctions})"
                     )
                     recompiledFiles["lib/arm64-v8a/$libName"] = outSo
                 }

@@ -43,7 +43,37 @@ const char* Elf32Parser::readDynString(const Elf32Image& img, uint32_t strtabVad
     return reinterpret_cast<const char*>(p);
 }
 
-bool Elf32Parser::parseFile(const std::string& filePath, Elf32Image& outImage, std::string& outError) {
+void Elf32Parser::detectPltStubs(Elf32Image& img, uint32_t pltStart, uint32_t pltEnd) const {
+    if (pltEnd <= pltStart || (pltEnd - pltStart) < 20) return;
+    // Standard ARM32 PLT0 is 20 bytes, followed by 12-byte stubs:
+    //   ADD ip, pc, #imm20   (0xE28FC6xx)
+    //   ADD ip, ip, #imm12   (0xE28CCxxx)
+    //   LDR pc, [ip, #imm12]! (0xE5BCFxxx)
+    for (uint32_t addr = pltStart; addr + 12 <= pltEnd; addr += 4) {
+        uint32_t w0 = 0, w1 = 0, w2 = 0;
+        if (!img.readU32(addr, w0) || !img.readU32(addr + 4, w1) || !img.readU32(addr + 8, w2)) {
+            break;
+        }
+        if ((w0 & 0xFFFFF000u) == 0xE28FC000u &&
+            (w1 & 0xFFFFF000u) == 0xE28CC000u &&
+            (w2 & 0xFFFFF000u) == 0xE5BCF000u) {
+            auto ror = [](uint32_t v, uint32_t r) {
+                r &= 31u;
+                return r ? ((v >> r) | (v << (32u - r))) : v;
+            };
+            uint32_t imm0 = ror(w0 & 0xFFu, ((w0 >> 8) & 0xFu) * 2u);
+            uint32_t imm1 = ror(w1 & 0xFFu, ((w1 >> 8) & 0xFu) * 2u);
+            uint32_t imm2 = w2 & 0xFFFu;
+            uint32_t gotAddr = (addr + 8u) + imm0 + imm1 + imm2;
+            auto it = img.importSlotMap.find(gotAddr);
+            if (it != img.importSlotMap.end()) {
+                img.pltStubMap[addr] = it->second;
+            }
+        }
+    }
+}
+
+bool Elf32Parser::parseFile(const std::string& filePath, uint32_t guestBias, Elf32Image& outImage, std::string& outError) {
     std::ifstream ifs(filePath, std::ios::binary | std::ios::ate);
     if (!ifs.is_open()) {
         outError = "Cannot open ELF file: " + filePath;
@@ -60,12 +90,13 @@ bool Elf32Parser::parseFile(const std::string& filePath, Elf32Image& outImage, s
         outError = "Failed to read ELF file: " + filePath;
         return false;
     }
-    return parseMemory(buf.data(), buf.size(), filePath, outImage, outError);
+    return parseMemory(buf.data(), buf.size(), filePath, guestBias, outImage, outError);
 }
 
-bool Elf32Parser::parseMemory(const uint8_t* data, size_t size, const std::string& name, Elf32Image& outImage, std::string& outError) {
+bool Elf32Parser::parseMemory(const uint8_t* data, size_t size, const std::string& name, uint32_t guestBias, Elf32Image& outImage, std::string& outError) {
     outImage = Elf32Image{};
     outImage.path = name;
+    outImage.guestBias = (guestBias + 0xFFFu) & ~0xFFFu;
 
     if (!data || size < sizeof(Elf32_Ehdr)) {
         outError = "Buffer too small for ELF32 header";
@@ -94,7 +125,10 @@ bool Elf32Parser::parseMemory(const uint8_t* data, size_t size, const std::strin
 
     outImage.machine = ehdr.e_machine;
     outImage.type = ehdr.e_type;
-    outImage.entryPoint = ehdr.e_entry;
+    // For ET_EXEC, ignore guestBias so fixed virtual addresses remain intact
+    const uint32_t bias = (ehdr.e_type == ET_DYN) ? outImage.guestBias : 0u;
+    outImage.guestBias = bias;
+    outImage.entryPoint = ehdr.e_entry ? (ehdr.e_entry + bias) : 0u;
 
     if (ehdr.e_phoff == 0 || ehdr.e_phnum == 0 ||
         static_cast<uint64_t>(ehdr.e_phoff) + static_cast<uint64_t>(ehdr.e_phnum) * sizeof(Elf32_Phdr) > size) {
@@ -117,7 +151,7 @@ bool Elf32Parser::parseMemory(const uint8_t* data, size_t size, const std::strin
                 return false;
             }
             Elf32LoadSegment seg{};
-            seg.vaddr = ph.p_vaddr;
+            seg.vaddr = ph.p_vaddr + bias;
             seg.memsz = ph.p_memsz;
             seg.filesz = ph.p_filesz;
             seg.offset = ph.p_offset;
@@ -125,8 +159,8 @@ bool Elf32Parser::parseMemory(const uint8_t* data, size_t size, const std::strin
             seg.align = ph.p_align ? ph.p_align : 0x1000;
             outImage.segments.push_back(seg);
 
-            minV = std::min(minV, ph.p_vaddr);
-            uint64_t segEnd = static_cast<uint64_t>(ph.p_vaddr) + ph.p_memsz;
+            minV = std::min(minV, seg.vaddr);
+            uint64_t segEnd = static_cast<uint64_t>(seg.vaddr) + ph.p_memsz;
             if (segEnd > 0xFFFFFFFFULL) {
                 outError = "PT_LOAD segment overflows 32-bit address space";
                 return false;
@@ -134,7 +168,7 @@ bool Elf32Parser::parseMemory(const uint8_t* data, size_t size, const std::strin
             maxV = std::max(maxV, static_cast<uint32_t>(segEnd));
 
             if (ph.p_flags & PF_X) {
-                outImage.codeRanges.push_back({ph.p_vaddr, static_cast<uint32_t>(ph.p_vaddr + ph.p_filesz)});
+                outImage.codeRanges.push_back({seg.vaddr, static_cast<uint32_t>(seg.vaddr + ph.p_filesz)});
             }
         } else if (ph.p_type == PT_DYNAMIC) {
             dynPhdr = &ph;
@@ -146,11 +180,10 @@ bool Elf32Parser::parseMemory(const uint8_t* data, size_t size, const std::strin
         return false;
     }
 
-    // Align minV down to 4KB page
     minV &= ~0xFFFu;
     maxV = (maxV + 0xFFFu) & ~0xFFFu;
-    if (maxV - minV > 512u * 1024u * 1024u) {
-        outError = "ELF virtual memory span exceeds 512MB safety limit";
+    if (maxV - minV > 256u * 1024u * 1024u) {
+        outError = "ELF virtual memory span exceeds 256MB safety limit";
         return false;
     }
 
@@ -164,7 +197,8 @@ bool Elf32Parser::parseMemory(const uint8_t* data, size_t size, const std::strin
         }
     }
 
-    // Check section headers for .text / .plt bounds if present (more precise than whole PF_X segment)
+    uint32_t pltStart = 0, pltEnd = 0;
+
     if (ehdr.e_shoff != 0 && ehdr.e_shnum > 0 &&
         static_cast<uint64_t>(ehdr.e_shoff) + static_cast<uint64_t>(ehdr.e_shnum) * sizeof(Elf32_Shdr) <= size) {
         std::vector<Elf32_Shdr> shdrs(ehdr.e_shnum);
@@ -176,10 +210,15 @@ bool Elf32Parser::parseMemory(const uint8_t* data, size_t size, const std::strin
             if (static_cast<uint64_t>(shstr.sh_offset) + shstr.sh_size <= size) {
                 const char* shNames = reinterpret_cast<const char*>(data + shstr.sh_offset);
                 for (const auto& sh : shdrs) {
-                    if ((sh.sh_flags & SHF_EXECINSTR) && sh.sh_size > 0 && sh.sh_addr >= minV && sh.sh_addr < maxV) {
-                        std::string sname = (sh.sh_name < shstr.sh_size) ? (shNames + sh.sh_name) : "";
+                    std::string sname = (sh.sh_name < shstr.sh_size) ? (shNames + sh.sh_name) : "";
+                    uint32_t rebasedAddr = sh.sh_addr + bias;
+                    if (sname == ".plt" && sh.sh_size > 0) {
+                        pltStart = rebasedAddr;
+                        pltEnd = rebasedAddr + sh.sh_size;
+                    }
+                    if ((sh.sh_flags & SHF_EXECINSTR) && sh.sh_size > 0 && rebasedAddr >= minV && rebasedAddr < maxV) {
                         if (sname == ".text" || sname == ".init" || sname == ".fini") {
-                            sectionCodeRanges.push_back({sh.sh_addr, sh.sh_addr + sh.sh_size});
+                            sectionCodeRanges.push_back({rebasedAddr, rebasedAddr + sh.sh_size});
                         }
                     }
                 }
@@ -190,15 +229,14 @@ bool Elf32Parser::parseMemory(const uint8_t* data, size_t size, const std::strin
         }
     }
 
-    // Parse PT_DYNAMIC
-    if (dynPhdr && dynPhdr->p_vaddr >= minV && dynPhdr->p_memsz >= sizeof(Elf32_Dyn)) {
-        uint32_t dynVaddr = dynPhdr->p_vaddr;
+    if (dynPhdr && (dynPhdr->p_vaddr + bias) >= minV && dynPhdr->p_memsz >= sizeof(Elf32_Dyn)) {
+        uint32_t dynVaddr = dynPhdr->p_vaddr + bias;
         uint32_t count = dynPhdr->p_filesz / sizeof(Elf32_Dyn);
 
         uint32_t strtab = 0, strsz = 0, symtab = 0, syment = sizeof(Elf32_Sym);
         uint32_t rel = 0, relsz = 0, relent = sizeof(Elf32_Rel);
         uint32_t jmprel = 0, pltrelsz = 0;
-        uint32_t hashVaddr = 0, gnuHashVaddr = 0;
+        uint32_t hashVaddr = 0;
         uint32_t initArrayVaddr = 0, initArraySz = 0;
         uint32_t finiArrayVaddr = 0, finiArraySz = 0;
         std::vector<uint32_t> neededOffsets;
@@ -212,22 +250,21 @@ bool Elf32Parser::parseMemory(const uint8_t* data, size_t size, const std::strin
 
             switch (dyn.d_tag) {
                 case DT_NEEDED: neededOffsets.push_back(dyn.d_un.d_val); break;
-                case DT_STRTAB: strtab = dyn.d_un.d_ptr; break;
+                case DT_STRTAB: strtab = dyn.d_un.d_ptr + bias; break;
                 case DT_STRSZ: strsz = dyn.d_un.d_val; break;
-                case DT_SYMTAB: symtab = dyn.d_un.d_ptr; break;
+                case DT_SYMTAB: symtab = dyn.d_un.d_ptr + bias; break;
                 case DT_SYMENT: syment = dyn.d_un.d_val ? dyn.d_un.d_val : sizeof(Elf32_Sym); break;
-                case DT_REL: rel = dyn.d_un.d_ptr; break;
+                case DT_REL: rel = dyn.d_un.d_ptr + bias; break;
                 case DT_RELSZ: relsz = dyn.d_un.d_val; break;
                 case DT_RELENT: relent = dyn.d_un.d_val ? dyn.d_un.d_val : sizeof(Elf32_Rel); break;
-                case DT_JMPREL: jmprel = dyn.d_un.d_ptr; break;
+                case DT_JMPREL: jmprel = dyn.d_un.d_ptr + bias; break;
                 case DT_PLTRELSZ: pltrelsz = dyn.d_un.d_val; break;
-                case DT_HASH: hashVaddr = dyn.d_un.d_ptr; break;
-                case DT_GNU_HASH: gnuHashVaddr = dyn.d_un.d_ptr; break;
-                case DT_INIT: outImage.initFunc = dyn.d_un.d_ptr; break;
-                case DT_INIT_ARRAY: initArrayVaddr = dyn.d_un.d_ptr; break;
+                case DT_HASH: hashVaddr = dyn.d_un.d_ptr + bias; break;
+                case DT_INIT: outImage.initFunc = dyn.d_un.d_ptr ? (dyn.d_un.d_ptr + bias) : 0u; break;
+                case DT_INIT_ARRAY: initArrayVaddr = dyn.d_un.d_ptr + bias; break;
                 case DT_INIT_ARRAYSZ: initArraySz = dyn.d_un.d_val; break;
-                case DT_FINI: outImage.finiFunc = dyn.d_un.d_ptr; break;
-                case DT_FINI_ARRAY: finiArrayVaddr = dyn.d_un.d_ptr; break;
+                case DT_FINI: outImage.finiFunc = dyn.d_un.d_ptr ? (dyn.d_un.d_ptr + bias) : 0u; break;
+                case DT_FINI_ARRAY: finiArrayVaddr = dyn.d_un.d_ptr + bias; break;
                 case DT_FINI_ARRAYSZ: finiArraySz = dyn.d_un.d_val; break;
                 default: break;
             }
@@ -244,7 +281,7 @@ bool Elf32Parser::parseMemory(const uint8_t* data, size_t size, const std::strin
             for (uint32_t off = 0; off + 4 <= initArraySz; off += 4) {
                 uint32_t fn = 0;
                 if (outImage.readU32(initArrayVaddr + off, fn) && fn != 0 && fn != 0xFFFFFFFFu) {
-                    outImage.initArray.push_back(fn);
+                    outImage.initArray.push_back(fn + bias);
                 }
             }
         }
@@ -252,12 +289,11 @@ bool Elf32Parser::parseMemory(const uint8_t* data, size_t size, const std::strin
             for (uint32_t off = 0; off + 4 <= finiArraySz; off += 4) {
                 uint32_t fn = 0;
                 if (outImage.readU32(finiArrayVaddr + off, fn) && fn != 0 && fn != 0xFFFFFFFFu) {
-                    outImage.finiArray.push_back(fn);
+                    outImage.finiArray.push_back(fn + bias);
                 }
             }
         }
 
-        // Determine dynsym count
         uint32_t symCount = 0;
         if (hashVaddr) {
             uint32_t nchain = 0;
@@ -268,7 +304,7 @@ bool Elf32Parser::parseMemory(const uint8_t* data, size_t size, const std::strin
         if (symCount == 0 && strtab > symtab && syment > 0) {
             symCount = (strtab - symtab) / syment;
         }
-        if (symCount > 200000) symCount = 200000;
+        if (symCount > 250000) symCount = 250000;
 
         std::vector<Elf32SymbolInfo> allDynsyms;
         if (symtab && syment >= sizeof(Elf32_Sym)) {
@@ -281,7 +317,7 @@ bool Elf32Parser::parseMemory(const uint8_t* data, size_t size, const std::strin
 
                 Elf32SymbolInfo info{};
                 info.name = readDynString(outImage, strtab, strsz, sym.st_name);
-                info.value = sym.st_value;
+                info.value = sym.st_value ? (sym.st_value + bias) : 0u;
                 info.size = sym.st_size;
                 info.type = ELF32_ST_TYPE(sym.st_info);
                 info.bind = ELF32_ST_BIND(sym.st_info);
@@ -309,7 +345,7 @@ bool Elf32Parser::parseMemory(const uint8_t* data, size_t size, const std::strin
                 std::memcpy(&r, rp, sizeof(Elf32_Rel));
 
                 Elf32RelocInfo ri{};
-                ri.offset = r.r_offset;
+                ri.offset = r.r_offset + bias;
                 ri.type = ELF32_R_TYPE(r.r_info);
                 ri.symIndex = ELF32_R_SYM(r.r_info);
                 if (ri.symIndex < allDynsyms.size()) {
@@ -327,7 +363,22 @@ bool Elf32Parser::parseMemory(const uint8_t* data, size_t size, const std::strin
 
         parseRelTable(rel, relsz);
         parseRelTable(jmprel, pltrelsz);
-        (void)gnuHashVaddr;
+
+        if (pltStart && pltEnd) {
+            detectPltStubs(outImage, pltStart, pltEnd);
+        }
+    }
+
+    // Apply R_ARM_RELATIVE statically onto flatImage (since guestBias is fixed for this image)
+    for (const auto& reloc : outImage.relocations) {
+        if (reloc.type == kArmRelRelative) {
+            uint32_t cur = 0;
+            if (outImage.readU32(reloc.offset, cur)) {
+                cur += bias;
+                uint8_t* dst = outImage.flatImage.data() + (reloc.offset - outImage.minVaddr);
+                std::memcpy(dst, &cur, 4);
+            }
+        }
     }
 
     return true;

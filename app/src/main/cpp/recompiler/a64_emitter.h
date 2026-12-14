@@ -22,28 +22,56 @@ struct GuestToA64Entry {
     uint32_t a64Offset{0};
 };
 
+enum class TextPatchKind : uint8_t {
+    GotLoadX16 = 0,     // ADRP X16, GOT[index]; LDR X16, [X16, #off]
+    ImportStrAddrX0,    // ADRP X0, dynstr[index]; ADD X0, X0, #off
+    ModuleDescAddrX0    // ADRP X0, moduleDesc; ADD X0, X0, #off
+};
+
+struct TextPatchSite {
+    uint32_t textByteOffset{0};
+    TextPatchKind kind{TextPatchKind::GotLoadX16};
+    uint32_t index{0};          // GOT slot index or importedSymNames index
+};
+
 struct A64EmitStats {
     uint32_t decodedInsns{0};
     uint32_t translatedInsns{0};
     uint32_t fallbackInsns{0};
     uint32_t exportedFunctions{0};
+    uint32_t pltCallsResolved{0};
     uint32_t unresolvedBranches{0};
 };
 
 struct A64EmitResult {
     std::vector<uint8_t> textBytes;
     std::vector<RecompiledExport> exports;
-    std::vector<GuestToA64Entry> lookupTable; // Sorted by guestVaddr
+    std::vector<GuestToA64Entry> lookupTable;
+    std::vector<std::string> importNamesUsed;
+    std::vector<TextPatchSite> patchSites;
+    uint32_t moduleInitOffset{0};
     A64EmitStats stats;
 };
 
 class A64Emitter {
 public:
+    static constexpr uint32_t kGotGetArena         = 0;
+    static constexpr uint32_t kGotGetThreadSp      = 1;
+    static constexpr uint32_t kGotInitModule       = 2;
+    static constexpr uint32_t kGotCallImport       = 3;
+    static constexpr uint32_t kGotDispatchIndirect = 4;
+    static constexpr uint32_t kGotSyscall          = 5;
+    static constexpr uint32_t kGotRegisterJniEnv   = 6;
+    static constexpr uint32_t kGotCount            = 7;
+
     A64EmitResult emitFromElf32(const Elf32Image& image);
 
 private:
     void emitU32(uint32_t insn);
     void patchU32(size_t byteOffset, uint32_t insn);
+    void emitGotCall(uint32_t gotSlot);
+    void emitModuleInitStub();
+    void emitExportTrampoline(size_t byteOffset, uint32_t targetTextOffset);
 
     // Core AArch64 encodings
     void emitNop();
@@ -52,6 +80,7 @@ private:
     void emitMovk32(uint8_t rd, uint16_t imm16, uint8_t shift16 = 0);
     void emitMovImm32(uint8_t rd, uint32_t val);
     void emitMovReg32(uint8_t rd, uint8_t rm);
+    void emitMovReg64(uint8_t rd, uint8_t rm);
     void emitAddImm32(uint8_t rd, uint8_t rn, uint16_t imm12, bool setFlags = false);
     void emitSubImm32(uint8_t rd, uint8_t rn, uint16_t imm12, bool setFlags = false);
     void emitAddReg32(uint8_t rd, uint8_t rn, uint8_t rm, bool setFlags = false);
@@ -79,7 +108,6 @@ private:
     void emitAsrImm32(uint8_t rd, uint8_t rn, uint8_t shift);
     void emitRorImm32(uint8_t rd, uint8_t rn, uint8_t shift);
 
-    // 64-bit guest-arena address computation (X16 = X28 + W_rn)
     void emitComputeGuestAddr(uint8_t guestRn, bool regOffset, uint8_t guestRm, uint8_t shiftAmt, bool addOffset, uint32_t imm, bool preIndex);
     void emitLdrU32Off(uint8_t rt, uint8_t rn, uint32_t imm12Scaled);
     void emitStrU32Off(uint8_t rt, uint8_t rn, uint32_t imm12Scaled);
@@ -106,6 +134,7 @@ private:
     void emitFcvt(uint8_t vd, uint8_t vn, uint8_t vcvtOp);
     void emitVldr(uint8_t vd, uint8_t rn, bool isDouble);
     void emitVstr(uint8_t vd, uint8_t rn, bool isDouble);
+    void emitNeonVecOp(A32Op op, uint8_t vd, uint8_t vn, uint8_t vm, bool isQuad, bool isFloat, uint8_t elemSize);
 
     // Branches & Stack
     void emitB(int32_t imm26Words);
@@ -119,6 +148,7 @@ private:
     void emitLdpPost64(uint8_t rt1, uint8_t rt2, uint8_t rn, int32_t imm7Scaled);
 
     static uint8_t mapReg(uint8_t guestReg);
+    uint32_t internImportName(const std::string& name);
     void translateInsn(const A32Insn& insn, const Elf32Image& image, A64EmitStats& stats);
 
     struct PendingBranch {
@@ -134,6 +164,9 @@ private:
     std::vector<uint8_t> code_;
     std::unordered_map<uint32_t, uint32_t> guestToA64Offset_;
     std::vector<PendingBranch> pendingBranches_;
+    std::vector<TextPatchSite> patchSites_;
+    std::unordered_map<std::string, uint32_t> importNameIndex_;
+    std::vector<std::string> importNames_;
 };
 
 } // namespace emux::recompiler

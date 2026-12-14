@@ -104,6 +104,13 @@ enum class A32Op {
     VmrsApsr,
     Vpush,
     Vpop,
+    // NEON SIMD Vectors
+    Vld1,
+    Vst1,
+    VaddVec,
+    VsubVec,
+    VmulVec,
+    Vdup,
 };
 
 enum class ShiftType : uint8_t {
@@ -156,10 +163,13 @@ struct A32Insn {
 
     // VFP/NEON fields
     bool isDouble{false};  // F64 (D0..D31) vs F32 (S0..S31)
+    bool isQuad{false};    // NEON Q-register (128-bit) vs D-register (64-bit)
+    bool isVecFloat{false};
+    uint8_t vecElemSize{2}; // 0=8-bit, 1=16-bit, 2=32-bit
     uint8_t vd{0};
     uint8_t vn{0};
     uint8_t vm{0};
-    uint8_t vfpCount{0};   // For VPUSH/VPOP
+    uint8_t vfpCount{0};   // For VPUSH/VPOP/VLD1/VST1
     uint8_t vcvtOp{0};     // 0=s32->f32, 1=u32->f32, 2=f32->s32, 3=f32->u32, 4=f32->f64, 5=f64->f32
 };
 

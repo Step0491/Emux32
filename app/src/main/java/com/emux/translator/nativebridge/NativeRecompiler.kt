@@ -8,8 +8,10 @@ data class RecompileSoStats(
     val translatedInsns: Int = 0,
     val fallbackInsns: Int = 0,
     val exportedFunctions: Int = 0,
+    val pltResolved: Int = 0,
     val unresolvedBranches: Int = 0,
     val codeBytes: Long = 0,
+    val nextGuestBias: Long = 0x01000000L,
     val errorMessage: String? = null
 )
 
@@ -31,13 +33,17 @@ object NativeRecompiler {
     }
 
     external fun nativeInspectElf(inputSoPath: String): String
-    external fun nativeRecompileSo(inputSoPath: String, outputSoPath: String): String
+    external fun nativeRecompileSo(inputSoPath: String, outputSoPath: String, guestBias: Long): String
 
-    fun recompileSharedLibrary(inputSoPath: String, outputSoPath: String): RecompileSoStats {
+    fun recompileSharedLibrary(
+        inputSoPath: String,
+        outputSoPath: String,
+        guestBias: Long = 0x01000000L
+    ): RecompileSoStats {
         if (!isLoaded) {
             return RecompileSoStats(success = false, errorMessage = "Native recompiler library not loaded")
         }
-        val raw = nativeRecompileSo(inputSoPath, outputSoPath)
+        val raw = nativeRecompileSo(inputSoPath, outputSoPath, guestBias)
         if (!raw.startsWith("OK|")) {
             return RecompileSoStats(success = false, errorMessage = raw.removePrefix("ERROR: "))
         }
@@ -55,8 +61,10 @@ object NativeRecompiler {
             translatedInsns = map["translated"]?.toIntOrNull() ?: 0,
             fallbackInsns = map["fallback"]?.toIntOrNull() ?: 0,
             exportedFunctions = map["exports"]?.toIntOrNull() ?: 0,
+            pltResolved = map["pltResolved"]?.toIntOrNull() ?: 0,
             unresolvedBranches = map["unresolvedBranches"]?.toIntOrNull() ?: 0,
-            codeBytes = map["codeBytes"]?.toLongOrNull() ?: 0L
+            codeBytes = map["codeBytes"]?.toLongOrNull() ?: 0L,
+            nextGuestBias = map["nextBias"]?.toLongOrNull() ?: (guestBias + 0x01000000L)
         )
     }
 }

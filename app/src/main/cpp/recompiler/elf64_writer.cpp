@@ -1,4 +1,5 @@
 #include "elf64_writer.h"
+#include "emux_module_desc.h"
 
 #include <algorithm>
 #include <cstring>
@@ -11,6 +12,13 @@ namespace emux::recompiler {
 namespace {
 
 constexpr uint64_t kPageAlign = 0x4000ULL;
+
+#ifndef R_AARCH64_GLOB_DAT
+#define R_AARCH64_GLOB_DAT 1025
+#endif
+#ifndef R_AARCH64_RELATIVE
+#define R_AARCH64_RELATIVE 1027
+#endif
 
 inline uint64_t alignUp(uint64_t val, uint64_t align) {
     return (val + align - 1) & ~(align - 1);
@@ -55,6 +63,25 @@ bool isAndroidSystemLib(const std::string& lib) {
     return kSysLibs.count(lib) > 0;
 }
 
+uint32_t encodeAdrp(uint8_t rd, uint64_t pcVaddr, uint64_t targetVaddr) {
+    int64_t pcPage = static_cast<int64_t>(pcVaddr & ~0xFFFULL);
+    int64_t targetPage = static_cast<int64_t>(targetVaddr & ~0xFFFULL);
+    int64_t deltaPages = (targetPage - pcPage) >> 12;
+    uint32_t immlo = static_cast<uint32_t>(deltaPages) & 0x3u;
+    uint32_t immhi = (static_cast<uint32_t>(deltaPages) >> 2) & 0x7FFFFu;
+    return 0x90000000u | (immlo << 29) | (immhi << 5) | (rd & 31u);
+}
+
+uint32_t encodeLdr64PageOff(uint8_t rt, uint8_t rn, uint64_t targetVaddr) {
+    uint32_t imm12 = static_cast<uint32_t>((targetVaddr & 0xFF8ULL) >> 3);
+    return 0xF9400000u | (imm12 << 10) | ((rn & 31u) << 5) | (rt & 31u);
+}
+
+uint32_t encodeAdd64PageOff(uint8_t rd, uint8_t rn, uint64_t targetVaddr) {
+    uint32_t imm12 = static_cast<uint32_t>(targetVaddr & 0xFFFULL);
+    return 0x91000000u | (imm12 << 10) | ((rn & 31u) << 5) | (rd & 31u);
+}
+
 } // namespace
 
 bool Elf64Writer::writeSharedLibrary(
@@ -72,7 +99,7 @@ bool Elf64Writer::writeSharedLibrary(
     };
     addStr("");
 
-    // DT_NEEDED: always include libemux_shim.so + core Android libs + any system libs from sourceImage
+    // DT_NEEDED
     std::vector<std::string> needed = {"libemux_shim.so", "libc.so", "libm.so", "libdl.so", "liblog.so"};
     for (const auto& lib : sourceImage.neededLibs) {
         if (isAndroidSystemLib(lib) && std::find(needed.begin(), needed.end(), lib) == needed.end()) {
@@ -84,24 +111,46 @@ bool Elf64Writer::writeSharedLibrary(
         neededOffsets.push_back(addStr(lib));
     }
 
-    // Exported symbols + internal metadata symbols
+    // Add import names used directly by PLT calls and guest GOT relocs into .dynstr
+    std::vector<uint32_t> usedImportStrOffsets;
+    usedImportStrOffsets.reserve(emitted.importNamesUsed.size());
+    for (const auto& impName : emitted.importNamesUsed) {
+        usedImportStrOffsets.push_back(addStr(impName));
+    }
+
+    std::vector<EmuxGuestImportSlot> guestImportSlots;
+    guestImportSlots.reserve(sourceImage.importSlotMap.size());
+    for (const auto& kv : sourceImage.importSlotMap) {
+        EmuxGuestImportSlot slot{};
+        slot.guestSlotVaddr = kv.first;
+        slot.dynstrNameOffset = addStr(kv.second);
+        guestImportSlots.push_back(slot);
+    }
+
+    // Build .dynsym:
+    // [0] STN_UNDEF
+    // [1 .. E] exported functions
+    // [E+1 .. E+7] undefined shim imports (7 GOT slots)
     std::vector<std::string> symNames = {""};
     std::vector<uint32_t> symNameOffsets = {0};
     for (const auto& exp : emitted.exports) {
         symNames.push_back(exp.name);
         symNameOffsets.push_back(addStr(exp.name));
     }
-    const size_t metaStartIdx = symNames.size();
-    const char* metaNames[] = {
-        "__emux_lookup_table",
-        "__emux_lookup_count",
-        "__emux_text_offset",
-        "__emux_guest_data_offset",
-        "__emux_guest_min_vaddr"
+
+    const size_t shimSymStartIdx = symNames.size();
+    const char* shimNames[A64Emitter::kGotCount] = {
+        "emux_shim_get_arena",
+        "emux_shim_get_thread_sp",
+        "emux_shim_init_module",
+        "emux_shim_call_import",
+        "emux_shim_dispatch_indirect",
+        "emux_shim_syscall",
+        "emux_shim_register_jnienv"
     };
-    for (const char* mn : metaNames) {
-        symNames.emplace_back(mn);
-        symNameOffsets.push_back(addStr(mn));
+    for (const char* sn : shimNames) {
+        symNames.emplace_back(sn);
+        symNameOffsets.push_back(addStr(sn));
     }
 
     std::vector<uint32_t> hashTable = buildSysvHash(symNames);
@@ -109,20 +158,52 @@ bool Elf64Writer::writeSharedLibrary(
     const size_t dynsymBytes = symNames.size() * sizeof(Elf64_Sym);
     const size_t dynstrBytes = dynstr.size();
 
-    // PT_LOAD[0] (RX)
+    // Relocations in .rela.dyn:
+    // - 7 R_AARCH64_GLOB_DAT for GOT[0..6]
+    // - 1 R_AARCH64_RELATIVE for DT_INIT_ARRAY[0]
+    // - 6 R_AARCH64_RELATIVE for pointer fields inside EmuxModuleDesc
+    constexpr size_t kRelaCount = A64Emitter::kGotCount + 1 + 6;
+    const size_t relaBytes = kRelaCount * sizeof(Elf64_Rela);
+
+    // Guest DT_INIT + DT_INIT_ARRAY list
+    std::vector<uint32_t> guestInitFuncs;
+    if (sourceImage.initFunc) guestInitFuncs.push_back(sourceImage.initFunc);
+    for (uint32_t fn : sourceImage.initArray) guestInitFuncs.push_back(fn);
+
+    // PT_LOAD[0] (RX): Ehdr + Phdrs + .hash + .dynsym + .dynstr + .rela.dyn + .text
     constexpr uint16_t kPhnum = 4;
     const uint64_t phdrOff = sizeof(Elf64_Ehdr);
     const uint64_t hashOff = alignUp(phdrOff + kPhnum * sizeof(Elf64_Phdr), 8);
     const uint64_t dynsymOff = alignUp(hashOff + hashBytes, 8);
     const uint64_t dynstrOff = dynsymOff + dynsymBytes;
-    const uint64_t textOff = alignUp(dynstrOff + dynstrBytes, 16);
+    const uint64_t relaOff = alignUp(dynstrOff + dynstrBytes, 8);
+    const uint64_t textOff = alignUp(relaOff + relaBytes, 16);
     const uint64_t textSize = emitted.textBytes.empty() ? 4ULL : emitted.textBytes.size();
     const uint64_t rxEnd = textOff + textSize;
 
-    // PT_LOAD[1] (RW)
+    // PT_LOAD[1] (RW): .dynamic + .init_array + .got + EmuxModuleDesc + lookupTable + importSlots + initFuncs + guestData
     const uint64_t rwOff = alignUp(rxEnd, kPageAlign);
     const uint64_t rwVaddr = rwOff;
     const uint64_t dynamicOff = rwOff;
+
+    // Pre-calculate sizes of RW sub-regions
+    const size_t numDynamic = neededOffsets.size() + 12; // needed + 11 tags + DT_NULL
+    const uint64_t dynamicSize = numDynamic * sizeof(Elf64_Dyn);
+    const uint64_t initArrayOff = alignUp(dynamicOff + dynamicSize, 8);
+    const uint64_t initArraySize = sizeof(uint64_t);
+    const uint64_t gotOff = alignUp(initArrayOff + initArraySize, 8);
+    const uint64_t gotSize = A64Emitter::kGotCount * sizeof(uint64_t);
+    const uint64_t moduleDescOff = alignUp(gotOff + gotSize, 8);
+    const uint64_t moduleDescSize = sizeof(EmuxModuleDesc);
+    const uint64_t lookupOff = alignUp(moduleDescOff + moduleDescSize, 8);
+    const uint64_t lookupSize = emitted.lookupTable.size() * sizeof(GuestToA64Entry);
+    const uint64_t importSlotsOff = alignUp(lookupOff + lookupSize, 8);
+    const uint64_t importSlotsSize = guestImportSlots.size() * sizeof(EmuxGuestImportSlot);
+    const uint64_t guestInitOff = alignUp(importSlotsOff + importSlotsSize, 8);
+    const uint64_t guestInitSize = guestInitFuncs.size() * sizeof(uint32_t);
+    const uint64_t guestDataOff = alignUp(guestInitOff + guestInitSize, 16);
+    const uint64_t guestDataSize = sourceImage.flatImage.size();
+    const uint64_t totalFileSize = guestDataOff + guestDataSize;
 
     std::vector<Elf64_Dyn> dynEntries;
     auto pushDyn = [&](Elf64_Sxword tag, Elf64_Xword val) {
@@ -139,17 +220,13 @@ bool Elf64Writer::writeSharedLibrary(
     pushDyn(DT_SYMTAB, dynsymOff);
     pushDyn(DT_STRSZ, dynstrBytes);
     pushDyn(DT_SYMENT, sizeof(Elf64_Sym));
+    pushDyn(DT_RELA, relaOff);
+    pushDyn(DT_RELASZ, relaBytes);
+    pushDyn(DT_RELAENT, sizeof(Elf64_Rela));
+    pushDyn(DT_INIT_ARRAY, initArrayOff);
+    pushDyn(DT_INIT_ARRAYSZ, initArraySize);
     pushDyn(DT_FLAGS_1, DF_1_NOW);
     pushDyn(DT_NULL, 0);
-
-    const uint64_t dynamicSize = dynEntries.size() * sizeof(Elf64_Dyn);
-    const uint64_t metaVarsOff = alignUp(dynamicOff + dynamicSize, 8);
-    const uint64_t metaVarsSize = 4ULL * sizeof(uint64_t); // count, textOff, guestDataOff, guestMinVaddr
-    const uint64_t lookupOff = alignUp(metaVarsOff + metaVarsSize, 8);
-    const uint64_t lookupSize = emitted.lookupTable.size() * sizeof(GuestToA64Entry);
-    const uint64_t guestDataOff = alignUp(lookupOff + lookupSize, 16);
-    const uint64_t guestDataSize = sourceImage.flatImage.size();
-    const uint64_t totalFileSize = guestDataOff + guestDataSize;
 
     std::vector<uint8_t> outBuf(totalFileSize, 0);
 
@@ -197,8 +274,8 @@ bool Elf64Writer::writeSharedLibrary(
     phdrs[2].p_offset = dynamicOff;
     phdrs[2].p_vaddr = dynamicOff;
     phdrs[2].p_paddr = dynamicOff;
-    phdrs[2].p_filesz = dynamicSize;
-    phdrs[2].p_memsz = dynamicSize;
+    phdrs[2].p_filesz = dynEntries.size() * sizeof(Elf64_Dyn);
+    phdrs[2].p_memsz = dynEntries.size() * sizeof(Elf64_Dyn);
     phdrs[2].p_align = 8;
 
     phdrs[3].p_type = PT_GNU_STACK;
@@ -218,51 +295,104 @@ bool Elf64Writer::writeSharedLibrary(
         s.st_other = STV_DEFAULT;
         s.st_shndx = 1;
         s.st_value = textOff + emitted.exports[i].a64Offset;
-        s.st_size = 16;
+        s.st_size = 80;
     }
-
-    auto setObjSym = [&](size_t idx, uint64_t vaddr, uint64_t sz) {
-        Elf64_Sym& s = syms[idx];
-        s.st_name = symNameOffsets[idx];
-        s.st_info = ELF64_ST_INFO(STB_GLOBAL, STT_OBJECT);
+    for (size_t k = 0; k < A64Emitter::kGotCount; ++k) {
+        Elf64_Sym& s = syms[shimSymStartIdx + k];
+        s.st_name = symNameOffsets[shimSymStartIdx + k];
+        s.st_info = ELF64_ST_INFO(STB_GLOBAL, STT_FUNC);
         s.st_other = STV_DEFAULT;
-        s.st_shndx = 2;
-        s.st_value = vaddr;
-        s.st_size = sz;
-    };
-    setObjSym(metaStartIdx + 0, lookupOff, lookupSize);
-    setObjSym(metaStartIdx + 1, metaVarsOff + 0, 8);
-    setObjSym(metaStartIdx + 2, metaVarsOff + 8, 8);
-    setObjSym(metaStartIdx + 3, metaVarsOff + 16, 8);
-    setObjSym(metaStartIdx + 4, metaVarsOff + 24, 8);
+        s.st_shndx = SHN_UNDEF;
+        s.st_value = 0;
+        s.st_size = 0;
+    }
 
     std::memcpy(outBuf.data() + dynsymOff, syms.data(), dynsymBytes);
     std::memcpy(outBuf.data() + dynstrOff, dynstr.data(), dynstrBytes);
 
-    if (!emitted.textBytes.empty()) {
-        std::memcpy(outBuf.data() + textOff, emitted.textBytes.data(), emitted.textBytes.size());
-    } else {
-        uint32_t ret = 0xD65F03C0u;
-        std::memcpy(outBuf.data() + textOff, &ret, 4);
+    // .rela.dyn
+    std::vector<Elf64_Rela> relas;
+    relas.reserve(kRelaCount);
+    for (size_t k = 0; k < A64Emitter::kGotCount; ++k) {
+        Elf64_Rela r{};
+        r.r_offset = gotOff + k * sizeof(uint64_t);
+        r.r_info = ELF64_R_INFO(shimSymStartIdx + k, R_AARCH64_GLOB_DAT);
+        r.r_addend = 0;
+        relas.push_back(r);
+    }
+    auto pushRel = [&](uint64_t ptrFieldOff, uint64_t targetOff) {
+        Elf64_Rela r{};
+        r.r_offset = ptrFieldOff;
+        r.r_info = ELF64_R_INFO(0, R_AARCH64_RELATIVE);
+        r.r_addend = static_cast<Elf64_Sxword>(targetOff);
+        relas.push_back(r);
+    };
+    pushRel(initArrayOff, textOff + emitted.moduleInitOffset);
+    pushRel(moduleDescOff + offsetof(EmuxModuleDesc, textBase), textOff);
+    pushRel(moduleDescOff + offsetof(EmuxModuleDesc, lookupTable), lookupOff);
+    pushRel(moduleDescOff + offsetof(EmuxModuleDesc, guestImage), guestDataOff);
+    pushRel(moduleDescOff + offsetof(EmuxModuleDesc, importSlots), importSlotsOff);
+    pushRel(moduleDescOff + offsetof(EmuxModuleDesc, initFuncArray), guestInitOff);
+    pushRel(moduleDescOff + offsetof(EmuxModuleDesc, dynstrBase), dynstrOff);
+    std::memcpy(outBuf.data() + relaOff, relas.data(), relaBytes);
+
+    // Patch .text ADRP + LDR/ADD sites before copying .text
+    std::vector<uint8_t> patchedText = emitted.textBytes;
+    for (const auto& ps : emitted.patchSites) {
+        if (ps.textByteOffset + 8 > patchedText.size()) continue;
+        uint64_t pcVaddr = textOff + ps.textByteOffset;
+        uint32_t insn0 = 0xD503201Fu;
+        uint32_t insn1 = 0xD503201Fu;
+        if (ps.kind == TextPatchKind::GotLoadX16) {
+            uint64_t target = gotOff + static_cast<uint64_t>(ps.index) * sizeof(uint64_t);
+            insn0 = encodeAdrp(16, pcVaddr, target);
+            insn1 = encodeLdr64PageOff(16, 16, target);
+        } else if (ps.kind == TextPatchKind::ImportStrAddrX0) {
+            uint64_t target = dynstrOff + usedImportStrOffsets[ps.index];
+            insn0 = encodeAdrp(0, pcVaddr, target);
+            insn1 = encodeAdd64PageOff(0, 0, target);
+        } else if (ps.kind == TextPatchKind::ModuleDescAddrX0) {
+            uint64_t target = moduleDescOff;
+            insn0 = encodeAdrp(0, pcVaddr, target);
+            insn1 = encodeAdd64PageOff(0, 0, target);
+        }
+        std::memcpy(patchedText.data() + ps.textByteOffset, &insn0, 4);
+        std::memcpy(patchedText.data() + ps.textByteOffset + 4, &insn1, 4);
     }
 
-    std::memcpy(outBuf.data() + dynamicOff, dynEntries.data(), dynamicSize);
+    if (!patchedText.empty()) {
+        std::memcpy(outBuf.data() + textOff, patchedText.data(), patchedText.size());
+    }
 
-    // Metadata values
-    uint64_t metaVals[4] = {
-        static_cast<uint64_t>(emitted.lookupTable.size()),
-        textOff,
-        guestDataOff,
-        static_cast<uint64_t>(sourceImage.minVaddr)
-    };
-    std::memcpy(outBuf.data() + metaVarsOff, metaVals, sizeof(metaVals));
+    // Write RW sections
+    std::memcpy(outBuf.data() + dynamicOff, dynEntries.data(), dynEntries.size() * sizeof(Elf64_Dyn));
+
+    EmuxModuleDesc desc{};
+    desc.magic = kEmuxModuleMagic;
+    desc.textBase = textOff;
+    desc.lookupTable = lookupOff;
+    desc.lookupCount = emitted.lookupTable.size();
+    desc.guestImage = guestDataOff;
+    desc.guestImageSize = guestDataSize;
+    desc.guestMinVaddr = sourceImage.minVaddr;
+    desc.importSlots = importSlotsOff;
+    desc.importSlotCount = guestImportSlots.size();
+    desc.initFuncArray = guestInitOff;
+    desc.initFuncCount = guestInitFuncs.size();
+    desc.dynstrBase = dynstrOff;
+    std::memcpy(outBuf.data() + moduleDescOff, &desc, sizeof(desc));
 
     if (!emitted.lookupTable.empty()) {
         std::memcpy(outBuf.data() + lookupOff, emitted.lookupTable.data(), lookupSize);
     }
-
+    if (!guestImportSlots.empty()) {
+        std::memcpy(outBuf.data() + importSlotsOff, guestImportSlots.data(), importSlotsSize);
+    }
+    if (!guestInitFuncs.empty()) {
+        std::memcpy(outBuf.data() + guestInitOff, guestInitFuncs.data(), guestInitSize);
+    }
     if (!sourceImage.flatImage.empty()) {
-        std::memcpy(outBuf.data() + guestDataOff, sourceImage.flatImage.data(), sourceImage.flatImage.size());
+        std::memcpy(outBuf.data() + guestDataOff, sourceImage.flatImage.data(), guestDataSize);
     }
 
     std::ofstream ofs(outputPath, std::ios::binary | std::ios::trunc);
