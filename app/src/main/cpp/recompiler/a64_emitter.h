@@ -61,7 +61,7 @@ public:
     static constexpr uint32_t kGotCallImport       = 3;
     static constexpr uint32_t kGotDispatchIndirect = 4;
     static constexpr uint32_t kGotSyscall          = 5;
-    static constexpr uint32_t kGotRegisterJniEnv   = 6;
+    static constexpr uint32_t kGotMarshalExport    = 6;
     static constexpr uint32_t kGotCount            = 7;
 
     A64EmitResult emitFromElf32(const Elf32Image& image);
@@ -71,7 +71,7 @@ private:
     void patchU32(size_t byteOffset, uint32_t insn);
     void emitGotCall(uint32_t gotSlot);
     void emitModuleInitStub();
-    void emitExportTrampoline(size_t byteOffset, uint32_t targetTextOffset);
+    void emitExportTrampoline(size_t byteOffset, uint32_t targetTextOffset, uint32_t exportKind);
 
     // Core AArch64 encodings
     void emitNop();

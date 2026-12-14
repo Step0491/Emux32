@@ -16,7 +16,7 @@ constexpr uint8_t kHostSp   = 31; // SP
 constexpr uint8_t kHostLr   = 30; // X30
 
 constexpr size_t kInitStubBytes = 32u;
-constexpr size_t kTrampolineBytes = 80u;
+constexpr size_t kTrampolineBytes = 104u; // 26 instructions
 } // namespace
 
 uint8_t A64Emitter::mapReg(uint8_t guestReg) {
@@ -77,8 +77,9 @@ void A64Emitter::emitModuleInitStub() {
     emitRet(kHostLr);
 }
 
-void A64Emitter::emitExportTrampoline(size_t off, uint32_t targetTextOffset) {
-    // 20 instructions = 80 bytes: preserves X19..X28, saves X0..X3, loads X28 & W19, calls recompiled fn
+void A64Emitter::emitExportTrampoline(size_t off, uint32_t targetTextOffset, uint32_t exportKind) {
+    // 26 instructions = 104 bytes:
+    // Preserves X19..X28, saves X0..X3, loads X28 & W19, marshals JNIEnv/JavaVM if needed, calls fn
     patchU32(off + 0x00, 0xA9BA7BFDu); // STP X29, X30, [SP, #-96]!
     patchU32(off + 0x04, 0xA90153F3u); // STP X19, X20, [SP, #16]
     patchU32(off + 0x08, 0xA90273FBu); // STP X27, X28, [SP, #32]
@@ -97,20 +98,29 @@ void A64Emitter::emitExportTrampoline(size_t off, uint32_t targetTextOffset) {
     patchU32(off + 0x2C, 0xD63F0200u); // BLR X16
     patchU32(off + 0x30, 0x2A0003F3u); // MOV W19, W0
 
-    patchU32(off + 0x34, 0xA94307E0u); // LDP X0, X1, [SP, #48]
-    patchU32(off + 0x38, 0xA9440FE2u); // LDP X2, X3, [SP, #64]
+    // Marshal X0/X1 (JavaVM* for JNI_OnLoad, JNIEnv*+jobject for Java_*)
+    patchU32(off + 0x34, 0x52800000u | ((exportKind & 0xFFFFu) << 5)); // MOV W0, #exportKind
+    patchU32(off + 0x38, 0x9100C3E1u); // ADD X1, SP, #48
+    patchSites_.push_back({static_cast<uint32_t>(off + 0x3C), TextPatchKind::GotLoadX16, kGotMarshalExport});
+    patchU32(off + 0x3C, 0xD503201Fu); // ADRP X16
+    patchU32(off + 0x40, 0xD503201Fu); // LDR X16
+    patchU32(off + 0x44, 0xD63F0200u); // BLR X16
+
+    patchU32(off + 0x48, 0xA94307E0u); // LDP X0, X1, [SP, #48]
+    patchU32(off + 0x4C, 0xA9440FE2u); // LDP X2, X3, [SP, #64]
 
     if (targetTextOffset != UINT32_MAX) {
-        int32_t blWords = static_cast<int32_t>(targetTextOffset - (off + 0x3C)) / 4;
-        patchU32(off + 0x3C, 0x94000000u | (static_cast<uint32_t>(blWords) & 0x03FFFFFFu));
+        int32_t blWords = static_cast<int32_t>(targetTextOffset - (off + 0x50)) / 4;
+        patchU32(off + 0x50, 0x94000000u | (static_cast<uint32_t>(blWords) & 0x03FFFFFFu));
     } else {
-        patchU32(off + 0x3C, 0x52800000u); // MOV W0, #0
+        patchU32(off + 0x50, 0x52800000u); // MOV W0, #0
     }
 
-    patchU32(off + 0x40, 0xA94273FBu); // LDP X27, X28, [SP, #32]
-    patchU32(off + 0x44, 0xA94153F3u); // LDP X19, X20, [SP, #16]
-    patchU32(off + 0x48, 0xA8C67BFDu); // LDP X29, X30, [SP], #96
-    patchU32(off + 0x4C, 0xD65F03C0u); // RET
+    patchU32(off + 0x54, 0xA94273FBu); // LDP X27, X28, [SP, #32]
+    patchU32(off + 0x58, 0xA94153F3u); // LDP X19, X20, [SP, #16]
+    patchU32(off + 0x5C, 0xA8C67BFDu); // LDP X29, X30, [SP], #96
+    patchU32(off + 0x60, 0xD65F03C0u); // RET
+    patchU32(off + 0x64, 0xD503201Fu); // NOP pad
 }
 
 void A64Emitter::emitNop() { emitU32(0xD503201Fu); }
@@ -890,7 +900,10 @@ A64EmitResult A64Emitter::emitFromElf32(const Elf32Image& image) {
         uint32_t trampOff = static_cast<uint32_t>(trampBase + i * kTrampolineBytes);
         auto it = guestToA64Offset_.find(exp.address());
         uint32_t targetOff = (it != guestToA64Offset_.end()) ? it->second : UINT32_MAX;
-        emitExportTrampoline(trampOff, targetOff);
+        uint32_t exportKind = 0;
+        if (exp.name == "JNI_OnLoad" || exp.name == "JNI_OnUnload") exportKind = 1;
+        else if (exp.name.rfind("Java_", 0) == 0) exportKind = 2;
+        emitExportTrampoline(trampOff, targetOff, exportKind);
 
         RecompiledExport re{};
         re.name = exp.name;

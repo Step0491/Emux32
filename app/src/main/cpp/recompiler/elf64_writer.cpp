@@ -146,7 +146,7 @@ bool Elf64Writer::writeSharedLibrary(
         "emux_shim_call_import",
         "emux_shim_dispatch_indirect",
         "emux_shim_syscall",
-        "emux_shim_register_jnienv"
+        "emux_shim_marshal_export_args"
     };
     for (const char* sn : shimNames) {
         symNames.emplace_back(sn);
@@ -306,7 +306,7 @@ bool Elf64Writer::writeSharedLibrary(
         s.st_other = STV_DEFAULT;
         s.st_shndx = 1;
         s.st_value = textOff + emitted.exports[i].a64Offset;
-        s.st_size = 80;
+        s.st_size = 104;
     }
     for (size_t k = 0; k < A64Emitter::kGotCount; ++k) {
         Elf64_Sym& s = syms[shimSymStartIdx + k];
