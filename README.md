@@ -5,24 +5,11 @@
 [![Host ABI](https://img.shields.io/badge/Recompiler-ARM64--v8a-blue?style=for-the-badge)](https://github.com/Step0491/Emux32)
 [![Target Conversion](https://img.shields.io/badge/Output-Standalone%20ARM64%20APK-orange?style=for-the-badge)](https://github.com/Step0491/Emux32)
 
-**Emux32** è un'applicazione Android nativa a 64-bit (`arm64-v8a`) progettata per **ricompilare staticamente** APK Android a 32-bit (`armeabi-v7a` / `armeabi`) in **APK standalone a 64-bit (`arm64-v8a`)**, installabili ed eseguibili su dispositivi moderni privi di supporto hardware AArch32 EL0 (Snapdragon 8 Gen 2/3, Tensor G3/G4, Dimensity 9200/9300, ecc.).
+**Emux32** è un ricompilatore statico AOT per Android (`arm64-v8a`) che converte APK a 32-bit (`armeabi-v7a` / `armeabi`) in **APK standalone a 64-bit (`arm64-v8a`)**, installabili ed eseguibili su dispositivi moderni privi di supporto hardware AArch32 EL0 (Snapdragon 8 Gen 2/3, Tensor G3/G4, Dimensity 9200/9300, ecc.).
 
 ---
 
-## 🔄 Com'era Prima vs Com'è Ora
-
-| Aspetto | Prima (Emulatore Runtime DBT) | Ora (Ricompilatore Statico APK 32→64) |
-| :--- | :--- | :--- |
-| **Approccio** | Emulava il gioco a 32-bit *dentro* il processo di Emux32 a runtime (`GamePlayerScreen`) | Converte gli `.so` `armeabi-v7a` in `arm64-v8a` e genera un **nuovo APK 64-bit standalone** firmato |
-| **Motore CPU** | `Dynarmic` + wrapper `Unicorn` (`unicorn_impl.cpp`) + `externals/dynarmic` + Boost (~migliaia di file) | **Ricompilatore AOT C++20 leggero** (`Elf32Parser` + `Arm32Decoder` + `A64Emitter` + `Elf64Writer`) |
-| **Sottosistemi virtualizzati** | Virtualizzazione completa pesante (`gles_virtualizer`, `audio_thunker`, `syscall_thunker`, `vfs_zip`, `guest_proc_fs`, `guest_memory`, `tb_cache`, `pvrtc_decompress`) | Rimossi: l'APK ricompilato usa **direttamente** Activity, DEX, Surface, OpenGL ES, Audio, Asset e OBB nativi di Android |
-| **Runtime nell'APK target** | Host Emux32 (`NativeEngine`) | Micro-shim nativo `libemux_shim.so` (`arm64-v8a`) iniettato dentro l'APK di output |
-| **Compatibilità SDK / Android 14+** | Dipendeva dal container host | **Patcher AXML binario** (`targetSdkVersion < 26 → 26`, `minSdkVersion < 21 → 21`, `extractNativeLibs=true`) |
-| **Gestione File & Output** | Scansione fissa cartella giochi + avvio diretto | **File Picker (`+` OpenDocument)** + cartella `Emux32/apk`, salvataggio in `Emux32/output/` + **Save As** (`CreateDocument`), **Install** e **Share** |
-
----
-
-## 🏛️ Architettura Attuale
+## 🏛️ Come è stato realizzato (Architettura)
 
 ```text
   APK 32-bit (.apk)
