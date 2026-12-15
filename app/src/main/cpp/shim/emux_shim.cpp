@@ -1029,6 +1029,7 @@ EmuxRet2 dispatchJavaVmCall(uint32_t slotIdx, uint64_t a0, uint64_t a1, uint64_t
         case 6: { // GetEnv(vm, void** p_env32, jint version)
             void* envPtr = nullptr;
             jint r = vm->GetEnv(&envPtr, static_cast<jint>(a2));
+            SHIM_LOGI("JavaVM->GetEnv(ver=0x%x) -> r=%d env=%p", static_cast<uint32_t>(a2), r, envPtr);
             if (r == JNI_OK && envPtr && isGuestPtr(a1)) {
                 uint32_t env32 = wrapJniEnv(reinterpret_cast<JNIEnv*>(envPtr));
                 std::memcpy(guestToHost(a1), &env32, 4);
@@ -1446,14 +1447,21 @@ EmuxRet2 dispatchJniEnvCall(uint32_t slotIdx, uint64_t a0, uint64_t a1, uint64_t
                 const char* nm = reinterpret_cast<const char*>(g_guestArenaBase + arr[i].namePtr32);
                 const char* sg = reinterpret_cast<const char*>(g_guestArenaBase + arr[i].sigPtr32);
                 void* stubFn = createRegisteredNativeStub(arr[i].fnPtr32, sg);
+                SHIM_LOGI("RegisterNatives[%d/%d]: %s %s fn32=0x%x stub=%p",
+                          i, n, nm ? nm : "?", sg ? sg : "?", arr[i].fnPtr32, stubFn);
                 if (stubFn) m64.push_back(JNINativeMethod{nm, sg, stubFn});
             }
             {
                 std::lock_guard<std::mutex> lock(g_jniMutex);
                 sealCurrentNativeStubPageLocked();
             }
-            if (m64.empty()) return ret1(static_cast<uint64_t>(JNI_ERR));
-            return ret1(static_cast<uint64_t>(env->RegisterNatives(clazz, m64.data(), static_cast<jint>(m64.size()))));
+            if (m64.empty()) {
+                SHIM_LOGE("RegisterNatives: m64 empty -> JNI_ERR");
+                return ret1(static_cast<uint64_t>(JNI_ERR));
+            }
+            jint regRes = env->RegisterNatives(clazz, m64.data(), static_cast<jint>(m64.size()));
+            SHIM_LOGI("RegisterNatives(%d methods) -> %d", static_cast<int>(m64.size()), regRes);
+            return ret1(static_cast<uint64_t>(regRes));
         }
         case 216: return ret1(static_cast<uint64_t>(env->UnregisterNatives(unwrapJniHandle<jclass>(a1))));
         case 217: return ret1(static_cast<uint64_t>(env->MonitorEnter(unwrapJniHandle<jobject>(a1))));
@@ -2392,6 +2400,8 @@ uint32_t emux_shim_get_thread_sp() {
 __attribute__((visibility("default")))
 void emux_shim_marshal_export_args(uint32_t exportKind, uint64_t* savedArgs4) {
     if (!savedArgs4) return;
+    SHIM_LOGI("marshal_export_args(kind=%u, a0=0x%llx, a1=0x%llx)",
+              exportKind, static_cast<unsigned long long>(savedArgs4[0]), static_cast<unsigned long long>(savedArgs4[1]));
     if (exportKind == 1) {
         savedArgs4[0] = wrapJavaVM(reinterpret_cast<JavaVM*>(savedArgs4[0]));
     } else if (exportKind == 2) {
@@ -3554,9 +3564,12 @@ EmuxRet2 emux_shim_call_import(
         std::lock_guard<std::mutex> lock(g_moduleMutex);
         auto expIt = g_guestExports.find(targetSym);
         if (expIt != g_guestExports.end()) {
+            SHIM_LOGI("%s(%s) -> guestExport 0x%x", symName, targetSym, expIt->second);
             return ret1(expIt->second);
         }
-        return ret1(internImportTokenLocked(targetSym));
+        uint32_t tok = internImportTokenLocked(targetSym);
+        SHIM_LOGI("%s(%s) -> importToken 0x%x", symName, targetSym, tok);
+        return ret1(tok);
     }
 
     // 6b. ARM32 softfp -> AArch64 AAPCS64 float/double ABI marshaling (libm & GLESv2)
