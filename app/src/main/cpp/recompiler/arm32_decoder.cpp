@@ -765,6 +765,11 @@ A32Insn Arm32Decoder::decodeThumb(uint32_t pc, const uint8_t* ptr, size_t maxByt
             bool isSigned = ((hw1 >> 8) & 1u) != 0;
             insn.rn = static_cast<uint8_t>(hw1 & 0xFu);
             insn.rd = static_cast<uint8_t>((hw2 >> 12) & 0xFu);
+            if (load && insn.rd == 15 && sizeBits != 2) {
+                // PLD / PLDW / PLI preload hints (Rt == 15 on byte/halfword) -> NOP
+                insn.op = A32Op::Nop;
+                return insn;
+            }
             if (sizeBits == 0) insn.op = load ? (isSigned ? A32Op::Ldrsb : A32Op::Ldrb) : A32Op::Strb;
             else if (sizeBits == 1) insn.op = load ? (isSigned ? A32Op::Ldrsh : A32Op::Ldrh) : A32Op::Strh;
             else insn.op = load ? A32Op::Ldr : A32Op::Str;

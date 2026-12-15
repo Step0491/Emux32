@@ -60,9 +60,15 @@ fun scanEmuxStorage(context: Context, apkDir: File, obbDir: File): List<EmuxRom>
     for (dir in candidateApkDirs) {
         if (!dir.exists() || !dir.isDirectory) continue
         try {
-            dir.walkTopDown().maxDepth(2).filter { it.isFile && it.name.lowercase().endsWith(".apk") }.forEach {
-                discoveredApkFiles.add(it)
-            }
+            dir.walkTopDown()
+                .onEnter { subDir -> !subDir.name.equals("output", ignoreCase = true) }
+                .maxDepth(2)
+                .filter {
+                    it.isFile &&
+                        it.name.lowercase().endsWith(".apk") &&
+                        !it.name.lowercase().endsWith("_arm64.apk")
+                }
+                .forEach { discoveredApkFiles.add(it) }
         } catch (_: Throwable) {}
     }
     val apkFiles = discoveredApkFiles.toTypedArray()
