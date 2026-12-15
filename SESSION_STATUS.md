@@ -61,6 +61,9 @@ Dispositivo testato: `realme RMX5085EEA` (`arm64`, Kernel `6.6.118-android15`).
 
 ---
 
-## 4. Prossimi passi consigliati
-1. Aggiornare Emux32 all'ultima build (`ccfcde9`), ricompilare **Card Wars** e **Blood & Glory** e raccogliere l'output di `EmuxShim64` in un'unica esecuzione.
-2. Analizzare dal log cosa restituisce `NativeLoader.load` (`0x1104ad8`) in *Card Wars* e cosa accede `[R0, R2]` a `0xa328` in `libmzwinject.so` (*Blood & Glory*), applicando i fix in un unico blocco.
+## 4. Metodo di Lavoro & Prossimi Passi (Audit Offline → Fix in Batch)
+
+Per evitare ricompilazioni e aggiornamenti continui su telefono ad ogni singolo log, si opera con flusso da recompiler desktop:
+1. **Audit offline su PC**: analizzare direttamente i `.so` estratti di *Blood & Glory* (`libmzwinject.so` @ `0xa328`, `libngserv.so`, ecc.) e *Card Wars* (`libmain.so` @ `0x1104ad8`, `libunity.so`, `libmono.so`) sul PC per individuare **tutti insieme** gli opcode ARM32/Thumb-2 mancanti o decodificati male.
+2. **Fix in batch unico**: applicare tutte le correzioni al decoder/emitter/shim in un solo blocco.
+3. **Una sola build e verifica su dispositivo**: aggiornare Emux32 una sola volta e verificare con `adb logcat` (`EmuxShim64`, `Unity`, `AndroidRuntime:E libc:F DEBUG:F`).
