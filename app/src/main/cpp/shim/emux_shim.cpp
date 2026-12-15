@@ -931,7 +931,14 @@ uint64_t emux_shim_invoke_registered_native(
     uint64_t wa1 = guestWords.size() > 1 ? guestWords[1] : 0;
     uint64_t wa2 = guestWords.size() > 2 ? guestWords[2] : 0;
     uint64_t wa3 = guestWords.size() > 3 ? guestWords[3] : 0;
+    SHIM_LOGI("invoke_registered_native ENTER fn=0x%x sig=%s wa0=0x%llx wa1=0x%llx wa2=0x%llx",
+              meta->guestFn32, sig.c_str(),
+              static_cast<unsigned long long>(wa0),
+              static_cast<unsigned long long>(wa1),
+              static_cast<unsigned long long>(wa2));
     EmuxRet2 gRet = invokeGuestWithState(target, wa0, wa1, wa2, wa3, guestSp);
+    SHIM_LOGI("invoke_registered_native EXIT fn=0x%x -> r0=0x%llx",
+              meta->guestFn32, static_cast<unsigned long long>(gRet.r0));
 
     if (retKind == 'V') return 0;
     if (retKind == 'D') {
@@ -1183,7 +1190,12 @@ EmuxRet2 dispatchJniEnvCall(uint32_t slotIdx, uint64_t a0, uint64_t a1, uint64_t
                 static_cast<jsize>(lenArg)
             )));
         }
-        case 6:  return ret1(wrapJniHandle(env->FindClass(reinterpret_cast<const char*>(guestToHost(a1)))));
+        case 6: {
+            const char* clsName = reinterpret_cast<const char*>(guestToHost(a1));
+            jclass c = env->FindClass(clsName);
+            SHIM_LOGI("JNI->FindClass(%s) -> %p", clsName ? clsName : "(null)", c);
+            return ret1(wrapJniHandle(c));
+        }
         case 7:  return ret1(wrapJniHandle(env->FromReflectedMethod(unwrapJniHandle<jobject>(a1))));
         case 8:  return ret1(wrapJniHandle(env->FromReflectedField(unwrapJniHandle<jobject>(a1))));
         case 9:  return ret1(wrapJniHandle(env->ToReflectedMethod(unwrapJniHandle<jclass>(a1), unwrapJniHandle<jmethodID>(a2), static_cast<jboolean>(a3))));
@@ -1312,6 +1324,8 @@ EmuxRet2 dispatchJniEnvCall(uint32_t slotIdx, uint64_t a0, uint64_t a1, uint64_t
         case 169: {
             jboolean isCopy = JNI_FALSE;
             const char* utf = env->GetStringUTFChars(unwrapJniHandle<jstring>(a1), &isCopy);
+            SHIM_LOGI("JNI->GetStringUTFChars(str=0x%llx) -> %s",
+                      static_cast<unsigned long long>(a1), utf ? utf : "(null)");
             if (!utf) return ret1(0);
             uint32_t gPtr = copyHostStrToGuest(utf);
             if (gPtr && isGuestPtr(a2)) {
