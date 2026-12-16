@@ -393,14 +393,14 @@ A32Insn Arm32Decoder::decodeArm(uint32_t pc, uint32_t word) {
     }
 
     // MOVW / MOVT
-    if ((word & 0x0FB00000u) == 0x03000000u) {
+    if ((word & 0x0FF00000u) == 0x03000000u) {
         insn.op = A32Op::Movw;
         insn.rd = static_cast<uint8_t>((word >> 12) & 0xFu);
         insn.hasImm = true;
         insn.imm = ((word >> 4) & 0xF000u) | (word & 0xFFFu);
         return insn;
     }
-    if ((word & 0x0FB00000u) == 0x03400000u) {
+    if ((word & 0x0FF00000u) == 0x03400000u) {
         insn.op = A32Op::Movt;
         insn.rd = static_cast<uint8_t>((word >> 12) & 0xFu);
         insn.hasImm = true;
