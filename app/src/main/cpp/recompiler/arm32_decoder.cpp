@@ -846,6 +846,21 @@ A32Insn Arm32Decoder::decodeThumb(uint32_t pc, const uint8_t* ptr, size_t maxByt
     if ((hw1 & 0xFFC0u) == 0xB280u) { insn.op = A32Op::Uxth; insn.rd = hw1 & 7; insn.rm = (hw1 >> 3) & 7; return insn; }
     if ((hw1 & 0xFFC0u) == 0xB2C0u) { insn.op = A32Op::Uxtb; insn.rd = hw1 & 7; insn.rm = (hw1 >> 3) & 7; return insn; }
 
+    // REV / REV16
+    if ((hw1 & 0xFFC0u) == 0xBA00u) { insn.op = A32Op::Rev; insn.rd = hw1 & 7; insn.rm = (hw1 >> 3) & 7; return insn; }
+    if ((hw1 & 0xFFC0u) == 0xBA40u) { insn.op = A32Op::Rev16; insn.rd = hw1 & 7; insn.rm = (hw1 >> 3) & 7; return insn; }
+
+    // ADD SP, #imm7*4 / SUB SP, #imm7*4 (0xB000..0xB0FF)
+    if ((hw1 & 0xFF00u) == 0xB000u) {
+        bool isSub = ((hw1 >> 7) & 1u) != 0;
+        insn.op = isSub ? A32Op::Sub : A32Op::Add;
+        insn.rd = 13;
+        insn.rn = 13;
+        insn.hasImm = true;
+        insn.imm = (hw1 & 0x7Fu) * 4u;
+        return insn;
+    }
+
     // PUSH / POP
     if ((hw1 & 0xFE00u) == 0xB400u) {
         insn.op = A32Op::Stm;
@@ -980,6 +995,7 @@ A32Insn Arm32Decoder::decodeThumb(uint32_t pc, const uint8_t* ptr, size_t maxByt
             case 6: insn.op = A32Op::Sbc; break;
             case 7: insn.op = A32Op::Ror; break;
             case 8: insn.op = A32Op::Tst; break;
+            case 9: insn.op = A32Op::Rsb; insn.rn = insn.rm; insn.hasImm = true; insn.imm = 0; break;
             case 10: insn.op = A32Op::Cmp; break;
             case 11: insn.op = A32Op::Cmn; break;
             case 12: insn.op = A32Op::Orr; break;
