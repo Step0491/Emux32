@@ -2826,6 +2826,17 @@ EmuxRet2 emux_shim_call_import(
         return ret1(0);
     }
 
+    // 2b. C++ static local guard primitives (often not exported by Bionic)
+    if (std::strcmp(symName, "__cxa_guard_acquire") == 0) {
+        auto* guard = reinterpret_cast<volatile uint8_t*>(guestToHost(a0));
+        if (!guard || *guard != 0) return ret1(0);
+        *guard = 1;
+        return ret1(1);
+    }
+    if (std::strcmp(symName, "__cxa_guard_release") == 0 || std::strcmp(symName, "__cxa_guard_abort") == 0) {
+        return ret1(0);
+    }
+
     // 3. Variadic string formatting & Android logging
     if (std::strcmp(symName, "sprintf") == 0) {
         char* dst = reinterpret_cast<char*>(guestToHost(a0));

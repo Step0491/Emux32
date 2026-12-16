@@ -137,11 +137,20 @@ object ApkRecompilerPipeline {
             val soTempInDir = File(workDir, "in_so").apply { mkdirs() }
             val soTempOutDir = File(workDir, "out_so").apply { mkdirs() }
 
-            // Extract and recompile all 32-bit .so files
+            // Extract and recompile all 32-bit .so files (both lib/<abi>/ and assets/**/armeabi*/**/*.so)
             val recompiledFiles = mutableMapOf<String, File>()
+            val recompiledAssetFiles = mutableMapOf<String, File>()
             ZipFile(inputApk).use { zip ->
                 val targetEntries = zip.entries().asSequence()
                     .filter { !it.isDirectory && it.name.startsWith(sourceAbiPrefix) && it.name.endsWith(".so") }
+                    .toList()
+                val assetSoEntries = zip.entries().asSequence()
+                    .filter {
+                        !it.isDirectory &&
+                            it.name.startsWith("assets/") &&
+                            it.name.endsWith(".so") &&
+                            (it.name.contains("/armeabi-v7a/") || it.name.contains("/armeabi/"))
+                    }
                     .toList()
 
                 val totalLibs = targetEntries.size.coerceAtLeast(1)
@@ -196,6 +205,32 @@ object ApkRecompilerPipeline {
                     recompiledFiles["lib/arm64-v8a/$libName"] = outSo
                 }
 
+                // Also recompile any 32-bit .so files hidden inside assets/ (e.g. Blood & Glory assets/libs/armeabi-v7a/)
+                assetSoEntries.forEachIndexed { idx, entry ->
+                    val libName = entry.name.substringAfterLast('/')
+                    onProgress("Recompiling asset $libName (ARM32 -> AArch64)...", 0.65f)
+                    EmuxLogger.i(TAG, "Recompiling asset .so ${entry.name} at guestBias=0x${currentGuestBias.toString(16)}...")
+
+                    val inSo = File(soTempInDir, "asset_${idx}_$libName")
+                    val outSo = File(soTempOutDir, "asset_${idx}_$libName")
+                    zip.getInputStream(entry).use { input ->
+                        FileOutputStream(inSo).use { output -> input.copyTo(output) }
+                    }
+                    val stats = NativeRecompiler.recompileSharedLibrary(
+                        inSo.absolutePath,
+                        outSo.absolutePath,
+                        currentGuestBias
+                    )
+                    recompiledStats.add("assets/$libName" to stats)
+                    if (stats.success && outSo.exists()) {
+                        currentGuestBias = (stats.nextGuestBias + 0xFFFFFL) and -0x100000L
+                        recompiledAssetFiles[entry.name] = outSo
+                        EmuxLogger.i(TAG, "asset/$libName -> AArch64 OK (decoded=${stats.decodedInsns}, exports=${stats.exportedFunctions})")
+                    } else {
+                        EmuxLogger.w(TAG, "Failed to recompile asset ${entry.name}: ${stats.errorMessage}")
+                    }
+                }
+
                 // Inject libemux_shim.so and libc++_shared.so (from nativeLibraryDir or fallback to host APK lib/arm64-v8a/)
                 val shimFile = resolveHostNativeLib(context, workDir, "libemux_shim.so")
                     ?: return ApkRecompileResult(
@@ -246,6 +281,10 @@ object ApkRecompilerPipeline {
                             continue
                         }
 
+                        if (recompiledAssetFiles.containsKey(name)) {
+                            continue
+                        }
+
                         var bytes = zip.getInputStream(entry).use { it.readBytes() }
                         if (name == "AndroidManifest.xml") {
                             bytes = AxmlManifestPatcher.patchManifest(bytes)
@@ -261,6 +300,14 @@ object ApkRecompilerPipeline {
                             zos.write(bytes)
                             zos.closeEntry()
                         }
+                    }
+
+                    for ((entryName, file) in recompiledAssetFiles) {
+                        val bytes = FileInputStream(file).use { it.readBytes() }
+                        val outEntry = ZipEntry(entryName).apply { method = ZipEntry.DEFLATED }
+                        zos.putNextEntry(outEntry)
+                        zos.write(bytes)
+                        zos.closeEntry()
                     }
 
                     // Write all recompiled arm64-v8a .so files + libemux_shim.so as STORED with exact 16KB alignment (compatible with both 4KB & 16KB page devices)
