@@ -3587,6 +3587,17 @@ EmuxRet2 emux_shim_call_import(
         const char* targetSym = reinterpret_cast<const char*>(guestToHost(std::strcmp(symName, "dlsym") == 0 ? a1 : a0));
         if (!targetSym) return ret1(0);
         std::lock_guard<std::mutex> lock(g_moduleMutex);
+        if (std::strcmp(symName, "dlsym") == 0) {
+            auto hIt = g_dlopenHandles.find(static_cast<uint32_t>(a0));
+            if (hIt != g_dlopenHandles.end() && hIt->second) {
+                void* realSym = dlsym(hIt->second, targetSym);
+                if (!realSym) {
+                    SHIM_LOGI("dlsym(handle=0x%x, %s) -> 0 (not in target .so)",
+                              static_cast<uint32_t>(a0), targetSym);
+                    return ret1(0);
+                }
+            }
+        }
         auto expIt = g_guestExports.find(targetSym);
         if (expIt != g_guestExports.end()) {
             SHIM_LOGI("%s(%s) -> guestExport 0x%x", symName, targetSym, expIt->second);
