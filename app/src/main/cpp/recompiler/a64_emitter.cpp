@@ -541,14 +541,27 @@ void A64Emitter::translateInsn(const A32Insn& insn, const Elf32Image& image, A64
             case A32Op::Cmn: emitAddReg32(31, rn, kScratch0, true); break;
             case A32Op::And: emitAndReg32(rd, rn, kScratch0, setFlags); break;
             case A32Op::Tst: emitAndReg32(31, rn, kScratch0, true); break;
-            case A32Op::Orr: emitOrrReg32(rd, rn, kScratch0); break;
-            case A32Op::Orn: emitMvnReg32(kScratch0, kScratch0); emitOrrReg32(rd, rn, kScratch0); break;
-            case A32Op::Eor: emitEorReg32(rd, rn, kScratch0); break;
+            case A32Op::Orr:
+                emitOrrReg32(rd, rn, kScratch0);
+                if (setFlags) emitAddImm32(31, rd, 0, true);
+                break;
+            case A32Op::Orn:
+                emitMvnReg32(kScratch0, kScratch0);
+                emitOrrReg32(rd, rn, kScratch0);
+                if (setFlags) emitAddImm32(31, rd, 0, true);
+                break;
+            case A32Op::Eor:
+                emitEorReg32(rd, rn, kScratch0);
+                if (setFlags) emitAddImm32(31, rd, 0, true);
+                break;
             case A32Op::Teq:
                 emitEorReg32(kScratch0, rn, kScratch0);
                 emitAddImm32(31, kScratch0, 0, true); // Set exact N and Z flags for TEQ!
                 break;
-            case A32Op::Bic: emitBicReg32(rd, rn, kScratch0); break;
+            case A32Op::Bic:
+                emitBicReg32(rd, rn, kScratch0);
+                if (setFlags) emitAddImm32(31, rd, 0, true);
+                break;
             default: emitNop(); break;
         }
     };
@@ -584,6 +597,7 @@ void A64Emitter::translateInsn(const A32Insn& insn, const Elf32Image& image, A64
                 }
             } else if (insn.hasImm) {
                 emitMovImm32(rd, insn.imm);
+                if (insn.setFlags) emitAddImm32(31, rd, 0, true);
             } else {
                 uint8_t src = rm;
                 if (insn.rm == 15) {
@@ -598,6 +612,7 @@ void A64Emitter::translateInsn(const A32Insn& insn, const Elf32Image& image, A64
                 } else {
                     emitMovReg32(rd, src);
                 }
+                if (insn.setFlags) emitAddImm32(31, rd, 0, true);
             }
             break;
         case A32Op::Mvn:
@@ -612,6 +627,7 @@ void A64Emitter::translateInsn(const A32Insn& insn, const Elf32Image& image, A64
             } else {
                 emitMvnReg32(rd, rm);
             }
+            if (insn.setFlags) emitAddImm32(31, rd, 0, true);
             break;
         case A32Op::Add:
             if (insn.rn == 15 && insn.hasImm) {
@@ -669,26 +685,44 @@ void A64Emitter::translateInsn(const A32Insn& insn, const Elf32Image& image, A64
                 else if (insn.op == A32Op::Cmn) emitAddReg32(31, lhs, rhs, true);
                 else if (insn.op == A32Op::And) emitAndReg32(rd, lhs, rhs, insn.setFlags);
                 else if (insn.op == A32Op::Tst) emitAndReg32(31, lhs, rhs, true);
-                else if (insn.op == A32Op::Orr) emitOrrReg32(rd, lhs, rhs);
+                else if (insn.op == A32Op::Orr) {
+                    emitOrrReg32(rd, lhs, rhs);
+                    if (insn.setFlags) emitAddImm32(31, rd, 0, true);
+                }
                 else if (insn.op == A32Op::Orn) {
                     emitMvnReg32(kScratch1, rhs);
                     emitOrrReg32(rd, lhs, kScratch1);
+                    if (insn.setFlags) emitAddImm32(31, rd, 0, true);
                 }
-                else if (insn.op == A32Op::Eor) emitEorReg32(rd, lhs, rhs);
+                else if (insn.op == A32Op::Eor) {
+                    emitEorReg32(rd, lhs, rhs);
+                    if (insn.setFlags) emitAddImm32(31, rd, 0, true);
+                }
                 else if (insn.op == A32Op::Teq) {
                     emitEorReg32(kScratch0, lhs, rhs);
                     emitAddImm32(31, kScratch0, 0, true); // Set exact N and Z flags for TEQ!
                 }
-                else if (insn.op == A32Op::Bic) emitBicReg32(rd, lhs, rhs);
+                else if (insn.op == A32Op::Bic) {
+                    emitBicReg32(rd, lhs, rhs);
+                    if (insn.setFlags) emitAddImm32(31, rd, 0, true);
+                }
                 if (insn.rd == 15 && insn.op == A32Op::Add) {
                     emitShiftedGotCall(kGotDispatchIndirect);
                     emitRet(kHostLr);
                 }
             }
             break;
-        case A32Op::Mul: emitMul32(rd, rn, rm); break;
-        case A32Op::Mla: emitMadd32(rd, rn, rm, ra); break;
-        case A32Op::Mls: emitMsub32(rd, rn, rm, ra); break;
+        case A32Op::Mul:
+            emitMul32(rd, rn, rm);
+            if (insn.setFlags) emitAddImm32(31, rd, 0, true);
+            break;
+        case A32Op::Mla:
+            emitMadd32(rd, rn, rm, ra);
+            if (insn.setFlags) emitAddImm32(31, rd, 0, true);
+            break;
+        case A32Op::Mls:
+            emitMsub32(rd, rn, rm, ra);
+            break;
         case A32Op::Umull: emitUmull32(rd, ra, rn, rm, false); break;
         case A32Op::Smull: emitUmull32(rd, ra, rn, rm, true); break;
         case A32Op::Udiv: emitUdiv32(rd, rn, rm); break;
@@ -708,18 +742,22 @@ void A64Emitter::translateInsn(const A32Insn& insn, const Elf32Image& image, A64
         case A32Op::Lsl:
             if (insn.hasImm) emitLslImm32(rd, rm, static_cast<uint8_t>(insn.imm));
             else emitU32(0x1AC02000u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
+            if (insn.setFlags) emitAddImm32(31, rd, 0, true);
             break;
         case A32Op::Lsr:
             if (insn.hasImm) emitLsrImm32(rd, rm, static_cast<uint8_t>(insn.imm));
             else emitU32(0x1AC02400u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
+            if (insn.setFlags) emitAddImm32(31, rd, 0, true);
             break;
         case A32Op::Asr:
             if (insn.hasImm) emitAsrImm32(rd, rm, static_cast<uint8_t>(insn.imm));
             else emitU32(0x1AC02800u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
+            if (insn.setFlags) emitAddImm32(31, rd, 0, true);
             break;
         case A32Op::Ror:
             if (insn.hasImm) emitRorImm32(rd, rm, static_cast<uint8_t>(insn.imm));
             else emitU32(0x1AC02C00u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
+            if (insn.setFlags) emitAddImm32(31, rd, 0, true);
             break;
 
         case A32Op::Ldr:

@@ -354,6 +354,8 @@ object ApkRecompilerPipeline {
                         var bytes = zip.getInputStream(entry).use { it.readBytes() }
                         if (name == "AndroidManifest.xml") {
                             bytes = AxmlManifestPatcher.patchManifest(bytes)
+                        } else if (name.endsWith(".dex") && !name.contains('/')) {
+                            bytes = DexPatcher.patchDexIfNeeded(bytes)
                         }
                         if (name == "resources.arsc") {
                             zos.flush()
