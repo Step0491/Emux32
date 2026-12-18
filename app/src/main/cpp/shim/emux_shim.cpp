@@ -2644,12 +2644,21 @@ void emux_shim_init_module(const emux::EmuxModuleDesc* desc) {
     const uint32_t* initFns = reinterpret_cast<const uint32_t*>(desc->initFuncArray);
     if (initFns && desc->initFuncCount > 0) {
         uint32_t sp = emux_shim_get_thread_sp();
+        SHIM_LOGI("DT_INIT ENTER: guestMin=0x%llx count=%llu",
+                  static_cast<unsigned long long>(desc->guestMinVaddr),
+                  static_cast<unsigned long long>(desc->initFuncCount));
         for (uint64_t i = 0; i < desc->initFuncCount; ++i) {
             void* target = emux_shim_lookup_target(initFns[i]);
+            SHIM_LOGI("DT_INIT [%llu/%llu] guest=0x%x host=%p",
+                      static_cast<unsigned long long>(i + 1),
+                      static_cast<unsigned long long>(desc->initFuncCount),
+                      initFns[i], target);
             if (target) {
                 invokeGuestWithState(target, 0, 0, 0, 0, sp);
             }
         }
+        SHIM_LOGI("DT_INIT EXIT: guestMin=0x%llx",
+                  static_cast<unsigned long long>(desc->guestMinVaddr));
     }
 }
 
@@ -2840,17 +2849,6 @@ EmuxRet2 emux_shim_call_import(
             g_guestArenaBase[gAddr + 1] = 0u;
         }
         g_cxaGuardCv.notify_all();
-        return ret1(0);
-    }
-
-    // 2b. C++ static local guard primitives (often not exported by Bionic)
-    if (std::strcmp(symName, "__cxa_guard_acquire") == 0) {
-        auto* guard = reinterpret_cast<volatile uint8_t*>(guestToHost(a0));
-        if (!guard || *guard != 0) return ret1(0);
-        *guard = 1;
-        return ret1(1);
-    }
-    if (std::strcmp(symName, "__cxa_guard_release") == 0 || std::strcmp(symName, "__cxa_guard_abort") == 0) {
         return ret1(0);
     }
 
