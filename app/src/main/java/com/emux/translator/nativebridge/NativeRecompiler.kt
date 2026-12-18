@@ -34,11 +34,30 @@ object NativeRecompiler {
 
     external fun nativeInspectElf(inputSoPath: String): String
     external fun nativeRecompileSo(inputSoPath: String, outputSoPath: String, guestBias: Long): String
+    external fun nativeGenerateStubSo(inputSoPath: String, outputSoPath: String): String
     external fun nativeVerifyElf64Load(soPath: String, preloadPaths: Array<String>): String
 
     fun verifyRecompiledSo(soPath: String, preloadPaths: List<String>): String {
         if (!isLoaded) return "NOT_LOADED"
         return nativeVerifyElf64Load(soPath, preloadPaths.toTypedArray())
+    }
+
+    fun generateStubSharedLibrary(
+        inputSoPath: String,
+        outputSoPath: String
+    ): RecompileSoStats {
+        if (!isLoaded) {
+            return RecompileSoStats(success = false, errorMessage = "Native recompiler library not loaded")
+        }
+        val raw = nativeGenerateStubSo(inputSoPath, outputSoPath)
+        if (!raw.startsWith("OK|")) {
+            return RecompileSoStats(success = false, errorMessage = raw.removePrefix("ERROR: "))
+        }
+        val exports = raw.substringAfter("exports=", "0").toIntOrNull() ?: 0
+        return RecompileSoStats(
+            success = true,
+            exportedFunctions = exports
+        )
     }
 
     fun recompileSharedLibrary(

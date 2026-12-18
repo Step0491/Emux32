@@ -39,6 +39,23 @@ data class ApkRecompileResult(
 object ApkRecompilerPipeline {
     private const val TAG = "ApkRecompiler"
 
+    // Dead / legacy ad, billing, crack-injector & analytics SDKs replaced with clean 64-bit neutral stubs
+    private val DEAD_SDK_STUB_LIBS = setOf(
+        "libmzwinject.so",
+        "libgwallet.so",
+        "libIAP.so",
+        "libiapamazon.so",
+        "libAmazonIapV2Bridge.so",
+        "libflurry.so",
+        "libtapjoy.so"
+    )
+
+    private fun shouldStubLegacySdk(libName: String): Boolean {
+        if (libName in DEAD_SDK_STUB_LIBS) return true
+        val lower = libName.lowercase()
+        return lower.startsWith("libflurry") || lower.startsWith("libtapjoy")
+    }
+
     fun inspectApk(apkFile: File): ApkAbiReport {
         val arm32 = mutableListOf<String>()
         val arm64 = mutableListOf<String>()
@@ -140,6 +157,7 @@ object ApkRecompilerPipeline {
             // Extract and recompile all 32-bit .so files (both lib/<abi>/ and assets/**/armeabi*/**/*.so)
             val recompiledFiles = mutableMapOf<String, File>()
             val recompiledAssetFiles = mutableMapOf<String, File>()
+            val promotedAssetEntryNames = mutableSetOf<String>()
             ZipFile(inputApk).use { zip ->
                 val targetEntries = zip.entries().asSequence()
                     .filter { !it.isDirectory && it.name.startsWith(sourceAbiPrefix) && it.name.endsWith(".so") }
@@ -152,6 +170,16 @@ object ApkRecompilerPipeline {
                             (it.name.contains("/armeabi-v7a/") || it.name.contains("/armeabi/"))
                     }
                     .toList()
+
+                // Map real engine .so hidden inside assets/libs/armeabi*/ (e.g. Blood & Glory 6.3MB libunity.so / 3.7MB libmono.so)
+                val assetSoByName = mutableMapOf<String, ZipEntry>()
+                for (ae in assetSoEntries) {
+                    val base = ae.name.substringAfterLast('/')
+                    val existing = assetSoByName[base]
+                    if (existing == null || ae.size > existing.size) {
+                        assetSoByName[base] = ae
+                    }
+                }
 
                 val totalLibs = targetEntries.size.coerceAtLeast(1)
                 val customShimDir = outputApk.parentFile?.parentFile?.let { File(it, "shims/arm64-v8a") }
@@ -174,12 +202,49 @@ object ApkRecompilerPipeline {
                         return@forEachIndexed
                     }
 
+                    val inSo = File(soTempInDir, libName)
+                    val outSo = File(soTempOutDir, libName)
+
+                    // Replace dead/legacy SDKs (e.g. libmzwinject.so, libgwallet.so, libIAP.so, libAmazonIapV2Bridge.so)
+                    // with a clean 16KB-aligned 64-bit neutral stub exporting identical JNI_OnLoad/Java_* symbols.
+                    if (shouldStubLegacySdk(libName)) {
+                        onProgress("Generating 64-bit neutral stub for $libName...", pct)
+                        EmuxLogger.i(TAG, "Stubbing dead/legacy SDK $libName (preserving all JNI_OnLoad/Java_* exports)")
+                        zip.getInputStream(entry).use { input ->
+                            FileOutputStream(inSo).use { output -> input.copyTo(output) }
+                        }
+                        val stubStats = NativeRecompiler.generateStubSharedLibrary(inSo.absolutePath, outSo.absolutePath)
+                        recompiledStats.add("$libName [STUB]" to stubStats)
+                        if (!stubStats.success || !outSo.exists()) {
+                            return ApkRecompileResult(
+                                success = false,
+                                recompiledLibs = recompiledStats,
+                                errorMessage = "Failed to generate 64-bit stub for $libName: ${stubStats.errorMessage}"
+                            )
+                        }
+                        EmuxLogger.i(TAG, "$libName -> 64-bit STUB OK (exports=${stubStats.exportedFunctions})")
+                        recompiledFiles["lib/arm64-v8a/$libName"] = outSo
+                        return@forEachIndexed
+                    }
+
+                    // Promote real engine .so from assets/libs/armeabi*/ directly to lib/arm64-v8a/
+                    // when lib/armeabi-v7a/ only holds a tiny custom ELF32 proxy linker (W^X/SELinux safe).
+                    val assetCandidate = assetSoByName[libName]
+                    val sourceEntry = if (assetCandidate != null && assetCandidate.size > entry.size * 2) {
+                        promotedAssetEntryNames.add(assetCandidate.name)
+                        EmuxLogger.i(
+                            TAG,
+                            "Promoting ${assetCandidate.name} (${assetCandidate.size}B) over proxy ${entry.name} (${entry.size}B) -> lib/arm64-v8a/$libName"
+                        )
+                        assetCandidate
+                    } else {
+                        entry
+                    }
+
                     onProgress("Recompiling $libName (ARM32 -> AArch64)...", pct)
                     EmuxLogger.i(TAG, "Recompiling $libName at guestBias=0x${currentGuestBias.toString(16)}...")
 
-                    val inSo = File(soTempInDir, libName)
-                    val outSo = File(soTempOutDir, libName)
-                    zip.getInputStream(entry).use { input ->
+                    zip.getInputStream(sourceEntry).use { input ->
                         FileOutputStream(inSo).use { output -> input.copyTo(output) }
                     }
 
@@ -205,8 +270,9 @@ object ApkRecompilerPipeline {
                     recompiledFiles["lib/arm64-v8a/$libName"] = outSo
                 }
 
-                // Also recompile any 32-bit .so files hidden inside assets/ (e.g. Blood & Glory assets/libs/armeabi-v7a/)
+                // Recompile any remaining non-promoted 32-bit .so files hidden inside assets/
                 assetSoEntries.forEachIndexed { idx, entry ->
+                    if (entry.name in promotedAssetEntryNames) return@forEachIndexed
                     val libName = entry.name.substringAfterLast('/')
                     onProgress("Recompiling asset $libName (ARM32 -> AArch64)...", 0.65f)
                     EmuxLogger.i(TAG, "Recompiling asset .so ${entry.name} at guestBias=0x${currentGuestBias.toString(16)}...")
@@ -281,7 +347,7 @@ object ApkRecompilerPipeline {
                             continue
                         }
 
-                        if (recompiledAssetFiles.containsKey(name)) {
+                        if (recompiledAssetFiles.containsKey(name) || name in promotedAssetEntryNames) {
                             continue
                         }
 

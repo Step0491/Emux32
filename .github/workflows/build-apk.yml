@@ -45,7 +45,9 @@ jobs:
     - name: Build Debug APK
       run: |
         set -o pipefail
-        ./gradlew assembleDebug -PemuxBuildTag="${{ env.BUILD_NAME }}" -PemuxBuildTime="${{ env.BUILD_TIME }}" --stacktrace --no-daemon 2>&1 | tee gradle_output.log || {
+        VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))
+        echo "Building with versionCode=${VERSION_CODE}"
+        ./gradlew assembleDebug -PemuxBuildTag="${{ env.BUILD_NAME }}" -PemuxBuildTime="${{ env.BUILD_TIME }}" -PemuxVersionCode="${VERSION_CODE}" --stacktrace --no-daemon 2>&1 | tee gradle_output.log || {
           echo "==================== BUILD FAILURE DETECTED ===================="
           tail -n 120 gradle_output.log
           exit 1

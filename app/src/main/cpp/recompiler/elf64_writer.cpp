@@ -309,11 +309,18 @@ bool Elf64Writer::writeSharedLibrary(
     for (size_t i = 0; i < emitted.exports.size(); ++i) {
         Elf64_Sym& s = syms[i + 1];
         s.st_name = symNameOffsets[i + 1];
-        s.st_info = ELF64_ST_INFO(STB_GLOBAL, STT_FUNC);
         s.st_other = STV_DEFAULT;
-        s.st_shndx = 1;
-        s.st_value = textOff + emitted.exports[i].a64Offset;
-        s.st_size = A64Emitter::kTrampolineBytes;
+        if (emitted.exports[i].isFunction) {
+            s.st_info = ELF64_ST_INFO(STB_GLOBAL, STT_FUNC);
+            s.st_shndx = 1;
+            s.st_value = textOff + emitted.exports[i].a64Offset;
+            s.st_size = A64Emitter::kTrampolineBytes;
+        } else {
+            s.st_info = ELF64_ST_INFO(STB_GLOBAL, STT_OBJECT);
+            s.st_shndx = 2;
+            s.st_value = guestDataOff + (emitted.exports[i].guestVaddr - sourceImage.minVaddr);
+            s.st_size = 4;
+        }
     }
     for (size_t k = 0; k < A64Emitter::kGotCount; ++k) {
         Elf64_Sym& s = syms[shimSymStartIdx + k];
@@ -456,6 +463,208 @@ bool Elf64Writer::writeSharedLibrary(
         return false;
     }
 
+    return true;
+}
+
+bool Elf64Writer::writeStubSharedLibrary(
+    const std::string& outputPath,
+    const Elf32Image& sourceImage,
+    uint32_t& outExportedCount,
+    std::string& outError
+) {
+    outExportedCount = 0;
+
+    std::vector<uint8_t> dynstr;
+    auto addStr = [&](const std::string& s) -> uint32_t {
+        uint32_t off = static_cast<uint32_t>(dynstr.size());
+        dynstr.insert(dynstr.end(), s.begin(), s.end());
+        dynstr.push_back('\0');
+        return off;
+    };
+    addStr("");
+
+    const std::vector<std::string> needed = {"libc.so", "liblog.so"};
+    std::vector<uint32_t> neededOffsets;
+    for (const auto& lib : needed) {
+        neededOffsets.push_back(addStr(lib));
+    }
+
+    // Deduplicate exported function names from 32-bit .dynsym and guarantee JNI_OnLoad is present
+    std::vector<std::string> symNames = {""};
+    std::vector<uint32_t> symNameOffsets = {0};
+    std::unordered_set<std::string> seen;
+    bool hasJniOnLoad = false;
+
+    for (const auto& exp : sourceImage.exports) {
+        if (!exp.isFunction() || exp.name.empty()) continue;
+        if (seen.insert(exp.name).second) {
+            if (exp.name == "JNI_OnLoad") hasJniOnLoad = true;
+            symNames.push_back(exp.name);
+            symNameOffsets.push_back(addStr(exp.name));
+        }
+    }
+    if (!hasJniOnLoad) {
+        symNames.emplace_back("JNI_OnLoad");
+        symNameOffsets.push_back(addStr("JNI_OnLoad"));
+    }
+
+    outExportedCount = static_cast<uint32_t>(symNames.size() - 1);
+
+    std::vector<uint32_t> hashTable = buildSysvHash(symNames);
+    const size_t hashBytes = hashTable.size() * sizeof(uint32_t);
+    const size_t dynsymBytes = symNames.size() * sizeof(Elf64_Sym);
+    const size_t dynstrBytes = dynstr.size();
+
+    // Minimal AArch64 .text (32 bytes):
+    //   [0x00..0x0F] JNI_OnLoad stub: MOVZ W0, #6; MOVK W0, #1, LSL #16; RET; NOP  (returns JNI_VERSION_1_6 = 0x10006)
+    //   [0x10..0x1F] Neutral stub:    MOVZ W0, #0; RET; NOP; NOP                   (returns 0 / JNI_FALSE / NULL)
+    const uint32_t stubCode[8] = {
+        0x528000C0u, 0x72A00020u, 0xD65F03C0u, 0xD503201Fu,
+        0x52800000u, 0xD65F03C0u, 0xD503201Fu, 0xD503201Fu
+    };
+    const uint64_t textSize = sizeof(stubCode);
+
+    constexpr uint16_t kPhnum = 4;
+    const uint64_t phdrOff = sizeof(Elf64_Ehdr);
+    const uint64_t hashOff = alignUp(phdrOff + kPhnum * sizeof(Elf64_Phdr), 8);
+    const uint64_t dynsymOff = alignUp(hashOff + hashBytes, 8);
+    const uint64_t dynstrOff = dynsymOff + dynsymBytes;
+    const uint64_t textOff = alignUp(dynstrOff + dynstrBytes, 16);
+    const uint64_t rxEnd = textOff + textSize;
+
+    const uint64_t rwOff = alignUp(rxEnd, kPageAlign);
+    const uint64_t dynamicOff = rwOff;
+
+    std::vector<Elf64_Dyn> dynEntries;
+    auto pushDyn = [&](Elf64_Sxword tag, Elf64_Xword val) {
+        Elf64_Dyn d{};
+        d.d_tag = tag;
+        d.d_un.d_val = val;
+        dynEntries.push_back(d);
+    };
+    for (uint32_t off : neededOffsets) {
+        pushDyn(DT_NEEDED, off);
+    }
+    pushDyn(DT_HASH, hashOff);
+    pushDyn(DT_STRTAB, dynstrOff);
+    pushDyn(DT_SYMTAB, dynsymOff);
+    pushDyn(DT_STRSZ, dynstrBytes);
+    pushDyn(DT_SYMENT, sizeof(Elf64_Sym));
+    pushDyn(DT_NULL, 0);
+
+    const uint64_t dynamicSize = dynEntries.size() * sizeof(Elf64_Dyn);
+    const uint64_t rwEnd = dynamicOff + dynamicSize;
+    const uint64_t shstrOff = alignUp(rwEnd, 8);
+    const uint64_t shdrOff = shstrOff + 8;
+    const uint64_t totalFileSize = shdrOff + 4 * sizeof(Elf64_Shdr);
+
+    std::vector<uint8_t> outBuf(totalFileSize, 0);
+
+    Elf64_Ehdr ehdr{};
+    std::memcpy(ehdr.e_ident, ELFMAG, SELFMAG);
+    ehdr.e_ident[EI_CLASS] = ELFCLASS64;
+    ehdr.e_ident[EI_DATA] = ELFDATA2LSB;
+    ehdr.e_ident[EI_VERSION] = EV_CURRENT;
+    ehdr.e_ident[EI_OSABI] = ELFOSABI_NONE;
+    ehdr.e_type = ET_DYN;
+    ehdr.e_machine = EM_AARCH64;
+    ehdr.e_version = EV_CURRENT;
+    ehdr.e_entry = textOff;
+    ehdr.e_phoff = phdrOff;
+    ehdr.e_shoff = shdrOff;
+    ehdr.e_ehsize = sizeof(Elf64_Ehdr);
+    ehdr.e_phentsize = sizeof(Elf64_Phdr);
+    ehdr.e_phnum = kPhnum;
+    ehdr.e_shentsize = sizeof(Elf64_Shdr);
+    ehdr.e_shnum = 4;
+    ehdr.e_shstrndx = 1;
+    std::memcpy(outBuf.data(), &ehdr, sizeof(ehdr));
+
+    Elf64_Phdr phdrs[kPhnum]{};
+    phdrs[0].p_type = PT_LOAD;
+    phdrs[0].p_flags = PF_R | PF_X;
+    phdrs[0].p_offset = 0;
+    phdrs[0].p_vaddr = 0;
+    phdrs[0].p_paddr = 0;
+    phdrs[0].p_filesz = rxEnd;
+    phdrs[0].p_memsz = rxEnd;
+    phdrs[0].p_align = kPageAlign;
+
+    phdrs[1].p_type = PT_LOAD;
+    phdrs[1].p_flags = PF_R | PF_W;
+    phdrs[1].p_offset = rwOff;
+    phdrs[1].p_vaddr = rwOff;
+    phdrs[1].p_paddr = rwOff;
+    phdrs[1].p_filesz = rwEnd - rwOff;
+    phdrs[1].p_memsz = rwEnd - rwOff;
+    phdrs[1].p_align = kPageAlign;
+
+    phdrs[2].p_type = PT_DYNAMIC;
+    phdrs[2].p_flags = PF_R | PF_W;
+    phdrs[2].p_offset = dynamicOff;
+    phdrs[2].p_vaddr = dynamicOff;
+    phdrs[2].p_paddr = dynamicOff;
+    phdrs[2].p_filesz = dynamicSize;
+    phdrs[2].p_memsz = dynamicSize;
+    phdrs[2].p_align = 8;
+
+    phdrs[3].p_type = PT_GNU_STACK;
+    phdrs[3].p_flags = PF_R | PF_W;
+    phdrs[3].p_align = 16;
+
+    std::memcpy(outBuf.data() + phdrOff, phdrs, sizeof(phdrs));
+    std::memcpy(outBuf.data() + hashOff, hashTable.data(), hashBytes);
+
+    std::vector<Elf64_Sym> syms(symNames.size());
+    std::memset(syms.data(), 0, syms.size() * sizeof(Elf64_Sym));
+    for (size_t i = 1; i < symNames.size(); ++i) {
+        Elf64_Sym& s = syms[i];
+        s.st_name = symNameOffsets[i];
+        s.st_info = ELF64_ST_INFO(STB_GLOBAL, STT_FUNC);
+        s.st_other = STV_DEFAULT;
+        s.st_shndx = 1;
+        s.st_value = (symNames[i] == "JNI_OnLoad") ? textOff : (textOff + 16ULL);
+        s.st_size = 16;
+    }
+
+    std::memcpy(outBuf.data() + dynsymOff, syms.data(), dynsymBytes);
+    std::memcpy(outBuf.data() + dynstrOff, dynstr.data(), dynstrBytes);
+    std::memcpy(outBuf.data() + textOff, stubCode, textSize);
+    std::memcpy(outBuf.data() + dynamicOff, dynEntries.data(), dynamicSize);
+
+    Elf64_Shdr shdrs[4]{};
+    shdrs[1].sh_type = SHT_STRTAB;
+    shdrs[1].sh_offset = shstrOff;
+    shdrs[1].sh_size = 1;
+    shdrs[1].sh_addralign = 1;
+
+    shdrs[2].sh_type = SHT_DYNAMIC;
+    shdrs[2].sh_flags = SHF_WRITE | SHF_ALLOC;
+    shdrs[2].sh_addr = dynamicOff;
+    shdrs[2].sh_offset = dynamicOff;
+    shdrs[2].sh_size = dynamicSize;
+    shdrs[2].sh_link = 3;
+    shdrs[2].sh_addralign = 8;
+    shdrs[2].sh_entsize = sizeof(Elf64_Dyn);
+
+    shdrs[3].sh_type = SHT_STRTAB;
+    shdrs[3].sh_flags = SHF_ALLOC;
+    shdrs[3].sh_addr = dynstrOff;
+    shdrs[3].sh_offset = dynstrOff;
+    shdrs[3].sh_size = dynstrBytes;
+    shdrs[3].sh_addralign = 1;
+    std::memcpy(outBuf.data() + shdrOff, shdrs, sizeof(shdrs));
+
+    std::ofstream ofs(outputPath, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) {
+        outError = "Cannot open stub ELF64 file for writing: " + outputPath;
+        return false;
+    }
+    ofs.write(reinterpret_cast<const char*>(outBuf.data()), static_cast<std::streamsize>(outBuf.size()));
+    if (!ofs.good()) {
+        outError = "Failed while writing stub ELF64 file: " + outputPath;
+        return false;
+    }
     return true;
 }
 

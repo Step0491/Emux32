@@ -103,6 +103,38 @@ Java_com_emux_translator_nativebridge_NativeRecompiler_nativeRecompileSo(
     return env->NewStringUTF(oss.str().c_str());
 }
 
+JNIEXPORT jstring JNICALL
+Java_com_emux_translator_nativebridge_NativeRecompiler_nativeGenerateStubSo(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jstring inputSoPath,
+    jstring outputSoPath
+) {
+    std::string inPath = jstringToStd(env, inputSoPath);
+    std::string outPath = jstringToStd(env, outputSoPath);
+
+    REC_LOGI("Generating 64-bit neutral SDK stub: %s -> %s", inPath.c_str(), outPath.c_str());
+
+    emux::recompiler::Elf32Parser parser;
+    emux::recompiler::Elf32Image img;
+    std::string err;
+    if (!parser.parseFile(inPath, 0x01000000u, img, err)) {
+        REC_LOGE("Stub parse failed (%s): %s", inPath.c_str(), err.c_str());
+        return env->NewStringUTF(("ERROR: " + err).c_str());
+    }
+
+    uint32_t exportedCount = 0;
+    if (!emux::recompiler::Elf64Writer::writeStubSharedLibrary(outPath, img, exportedCount, err)) {
+        REC_LOGE("Stub ELF64 write failed (%s): %s", outPath.c_str(), err.c_str());
+        return env->NewStringUTF(("ERROR: " + err).c_str());
+    }
+
+    std::ostringstream oss;
+    oss << "OK|exports=" << exportedCount;
+    REC_LOGI("Stub generated OK: %s (%u exports)", outPath.c_str(), exportedCount);
+    return env->NewStringUTF(oss.str().c_str());
+}
+
 static int g_verifyPipeFd = -1;
 static void verifySigHandler(int sig, siginfo_t* info, void* uctxVoid) {
     if (g_verifyPipeFd >= 0) {

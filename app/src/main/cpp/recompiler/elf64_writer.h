@@ -17,6 +17,13 @@ public:
         const A64EmitResult& emitted,
         std::string& outError
     );
+
+    static bool writeStubSharedLibrary(
+        const std::string& outputPath,
+        const Elf32Image& sourceImage,
+        uint32_t& outExportedCount,
+        std::string& outError
+    );
 };
 
 } // namespace emux::recompiler

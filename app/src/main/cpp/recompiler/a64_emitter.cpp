@@ -126,20 +126,20 @@ void A64Emitter::emitExportTrampoline(size_t off, uint32_t targetTextOffset, uin
     patchU32(off + 0x34, 0xD63F0200u); // BLR X16
     patchU32(off + 0x38, 0x51004013u); // SUB W19, W0, #16
 
-    // Copy host args 4..7 (W4..W7) onto guest stack [W19 + 0..12]
-    patchU32(off + 0x3C, 0x8B334390u); // ADD X16, X28, W19, UXTW
-    patchU32(off + 0x40, 0xA94517E4u); // LDP X4, X5, [SP, #80]
-    patchU32(off + 0x44, 0x29001604u); // STP W4, W5, [X16, #0]
-    patchU32(off + 0x48, 0xA9461FE6u); // LDP X6, X7, [SP, #96]
-    patchU32(off + 0x4C, 0x29011E06u); // STP W6, W7, [X16, #8]
+    // Marshal X0..X7 FIRST (JavaVM* for JNI_OnLoad, JNIEnv*+jobject/jstring args for Java_*, ANativeActivity* for NativeActivity)
+    patchU32(off + 0x3C, 0x52800000u | ((exportKind & 0xFFFFu) << 5)); // MOV W0, #exportKind
+    patchU32(off + 0x40, 0x9100C3E1u); // ADD X1, SP, #48
+    patchSites_.push_back({static_cast<uint32_t>(off + 0x44), TextPatchKind::GotLoadX16, kGotMarshalExport});
+    patchU32(off + 0x44, 0xD503201Fu); // ADRP X16
+    patchU32(off + 0x48, 0xD503201Fu); // LDR X16
+    patchU32(off + 0x4C, 0xD63F0200u); // BLR X16
 
-    // Marshal X0/X1 (JavaVM* for JNI_OnLoad, JNIEnv*+jobject for Java_*, ANativeActivity* for NativeActivity)
-    patchU32(off + 0x50, 0x52800000u | ((exportKind & 0xFFFFu) << 5)); // MOV W0, #exportKind
-    patchU32(off + 0x54, 0x9100C3E1u); // ADD X1, SP, #48
-    patchSites_.push_back({static_cast<uint32_t>(off + 0x58), TextPatchKind::GotLoadX16, kGotMarshalExport});
-    patchU32(off + 0x58, 0xD503201Fu); // ADRP X16
-    patchU32(off + 0x5C, 0xD503201Fu); // LDR X16
-    patchU32(off + 0x60, 0xD63F0200u); // BLR X16
+    // Copy marshaled args 4..7 (W4..W7) onto guest stack [W19 + 0..12]
+    patchU32(off + 0x50, 0x8B334390u); // ADD X16, X28, W19, UXTW
+    patchU32(off + 0x54, 0xA94517E4u); // LDP X4, X5, [SP, #80]
+    patchU32(off + 0x58, 0x29001604u); // STP W4, W5, [X16, #0]
+    patchU32(off + 0x5C, 0xA9461FE6u); // LDP X6, X7, [SP, #96]
+    patchU32(off + 0x60, 0x29011E06u); // STP W6, W7, [X16, #8]
 
     patchU32(off + 0x64, 0xA94307E0u); // LDP X0, X1, [SP, #48]
     patchU32(off + 0x68, 0xA9440FE2u); // LDP X2, X3, [SP, #64]
@@ -1183,6 +1183,19 @@ A64EmitResult A64Emitter::emitFromElf32(const Elf32Image& image) {
         result.exports.push_back(std::move(re));
     }
 
+    // Also export global data symbols (STT_OBJECT / STT_NOTYPE, e.g. _MotionEvent_getAxisValue, mono_use_imt)
+    // so cross-module GOT relocations resolve to the real 32-bit guest data address instead of synthetic import tokens.
+    for (const auto& exp : image.exports) {
+        if (!exp.isFunction() && exp.address() >= image.minVaddr && exp.address() < image.maxVaddr) {
+            RecompiledExport re{};
+            re.name = exp.name;
+            re.guestVaddr = exp.address();
+            re.a64Offset = 0;
+            re.isFunction = false;
+            result.exports.push_back(std::move(re));
+        }
+    }
+
     result.lookupTable.reserve(guestToA64Offset_.size());
     for (const auto& kv : guestToA64Offset_) {
         result.lookupTable.push_back({kv.first, kv.second});
@@ -1192,7 +1205,7 @@ A64EmitResult A64Emitter::emitFromElf32(const Elf32Image& image) {
                   return a.guestVaddr < b.guestVaddr;
               });
 
-    result.stats.exportedFunctions = static_cast<uint32_t>(result.exports.size());
+    result.stats.exportedFunctions = static_cast<uint32_t>(fnExports.size());
     result.textBytes = std::move(code_);
     result.importNamesUsed = std::move(importNames_);
     result.patchSites = std::move(patchSites_);

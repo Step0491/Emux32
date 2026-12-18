@@ -1,69 +1,43 @@
 # Emux32 — Resoconto Sessione e Stato Lavori
 
-**Ultimo commit di riferimento su `main`**: `ccfcde9` (15/12/2026)  
-**Repository**: `https://github.com/Step0491/Emux32.git`
+**Ultimo aggiornamento**: 18/12/2026 (batch fix Android 17 / 16KB / JNI / EGL / SDK Stubs)  
+**Repository**: `https://github.com/Step0491/Emux32.git`  
+**Regole di progetto**: vedi `agent.md`
 
 ---
 
-## 1. Dove siamo arrivati
+## 1. Stato Architettura e Correzioni Applicate
 
-### Refactoring completo (Emulatore → Ricompilatore Statico APK 32→64 bit)
-- Rimossi `Dynarmic`, `Unicorn`, `GamePlayerScreen` e tutti i sottosistemi di emulazione runtime (`core/*`).
-- Implementato ricompilatore C++20 statico (`libemux_recompiler.so`):
-  - `Elf32Parser` (rebase `guestBias` per-`.so`, `.plt`, `R_ARM_RELATIVE`).
-  - `Arm32Decoder` (ARM32, Thumb-16/Thumb-2, `IT`, `TBB`/`TBH`, `LDRD`/`STRD`, `PLD`/`PLI` → `NOP`, VFP F32/F64, NEON vettoriale).
-  - `A64Emitter` (arena 512 MB su `X28`, stack guest `W19`, trampoline `JNI_OnLoad`/`Java_*`/`ANativeActivity_onCreate`, risoluzioni `.plt`, dispatch indiretto).
-  - `Elf64Writer` (`EM_AARCH64`, `p_align=16KB`, `.rela.dyn` GOT, `DT_INIT_ARRAY`, `EmuxModuleDesc`).
-- Implementato shim runtime (`libemux_shim.so`) iniettato negli APK ricompilati:
-  - Arena 512 MB, heap 32-bit, stack per-thread, vtable `JNIEnv32`/`JavaVM32`, handle map JNI 32-bit, `RegisterNatives` stub DINAMICI, bridge `pthread` (mutex/cond/TLS 4 byte), `FILE*` tokens, 10 argomenti da stack, `printf` variadiche, `dlopen`/`dlsym` cross-module (remap `/system/lib` → `/system/lib64`) e traduttore JIT al volo per `libmono.so`.
-- Pipeline APK & UI (Kotlin + Compose):
-  - Griglia filtrata (mostra solo gli APK 32-bit, nasconde `output/` e `*_arm64.apk`).
-  - **Pick APK** (`+` `OpenDocument`), salvataggio automatico con sovrascrittura in `Emux32/output/<nome>_arm64.apk`, **Save As** (`CreateDocument`), **Install** e **Share**.
-  - `AxmlManifestPatcher`: `minSdkVersion < 21 → 21`, `targetSdkVersion < 30 → 30` (evita l'errore `android:exported` di Android 12+ sui vecchi manifest), `extractNativeLibs=true`.
-  - Allineamento ZIP esatto (`CountingOutputStream`: 4096B per `.so`, 4B per `resources.arsc`) e firma v1/v2/v3 (`apksig` + `bcpkix`).
+### Refactoring completo (Ricompilatore Statico AOT APK 32→64 bit)
+- `libemux_recompiler.so` (C++20): `Elf32Parser`, `Arm32Decoder` (ARM32/Thumb-16/Thumb-2, `MOVW/MOVT`, `IT`, `TBB`/`TBH`, `LDRD`/`STRD`, VFP/NEON), `A64Emitter`, `Elf64Writer`.
+- `libemux_shim.so`: arena guest 512 MB su `X28`, heap 32-bit, stack per-thread `W19`, vtable `JNIEnv32`/`JavaVM32`, `RegisterNatives` dinamici, `pthread`/`FILE*`, `dlopen`/`dlsym` scoped per target `.so` (`808bf29`), traduttore JIT runtime per `libmono.so`.
+
+### Batch Fix Android 17 / ColorOS 17 & Pre-OpenGL (18/12/2026)
+1. **16 KB Page Size Compliance (Android 15/16/17)**: aggiunto `-Wl,-z,max-page-size=16384` in `app/src/main/cpp/CMakeLists.txt` su `emux_shim` ed `emux_recompiler` (oltre a `kPageAlign = 0x4000` già presente in `Elf64Writer` e allineamento ZIP 16 KB in `ApkRecompilerPipeline.kt`).
+2. **Versioning CI Monotonico**: `versionCode = 100 + GITHUB_RUN_NUMBER` in `app/build.gradle.kts` e `.github/workflows/build-apk.yml` per aggiornamenti in-app senza conflitti di downgrade.
+3. **Export globali `STT_OBJECT` / `STT_NOTYPE`**: `A64Emitter::emitFromElf32` ed `Elf64Writer::writeSharedLibrary` ora esportano anche i simboli dati globali (es. `_MotionEvent_getAxisValue`, `_MotionEvent_getButtonState`, `_MotionEvent_getToolType` da `libmain.so` e 36 simboli dati `mono_*` da `libmono.so`), evitando che i GOT cross-module ricevano token import fittizi `0x1E00xxxx`.
+4. **Marshaling `Java_*` su `X2..X7` + Log diagnostici**: `emitExportTrampoline` ora invoca `emux_shim_marshal_export_args` prima dello spill di `W4..W7` sullo stack guest; `emux_shim_marshal_export_args(kind=2)` rileva e converte automaticamente in handle 32-bit (`0x1F400xxx`) tutti i puntatori JNI host a 64-bit (TBI/MTE-safe) passati in `X2..X7` (risolve i troncamenti su `MzwLib_call(Context)`, `UnityPlayer.initJni(Context)`, `UnityPlayer.nativeRecreateGfxState(int, Surface)`). Aggiunti log di ingresso/uscita su `JNI_OnLoad`, `eglCreateWindowSurface`, `eglCreateContext`, `eglMakeCurrent` e primi 3 frame `eglSwapBuffers`.
+5. **16 Wrapper ABI `EGL` & `GLESv1_CM`**: aggiunti in `emux_shim.cpp` i wrapper espliciti per `eglGetCurrentContext`, `eglGetCurrentSurface`, `eglGetError`, `eglSwapInterval`, `glAlphaFunc`, `glColor4f`, `glFogf`, `glFogfv`, `glLightModelf`, `glLightf`, `glLightfv`, `glLoadMatrixf`, `glMaterialf`, `glMaterialfv`, `glTexEnvf`, `glTexEnvfv`.
+6. **Promozione `assets/libs/armeabi-v7a/*.so` → `lib/arm64-v8a/` (Blood & Glory)**: `ApkRecompilerPipeline.kt` rileva quando `lib/armeabi-v7a/` contiene un piccolo proxy ELF32 (`libunity_proxy.so` 56 KB / `libmono_proxy.so` 98 KB) e promuove direttamente i binari reali da `assets/libs/armeabi-v7a/` (`libunity.so` 6.3 MB / `libmono.so` 3.7 MB) dentro `lib/arm64-v8a/`, eliminando il caricamento custom W^X/SELinux.
+7. **Stub 64-bit automatici per SDK morti/legacy**: aggiunto `Elf64Writer::writeStubSharedLibrary` + `NativeRecompiler.generateStubSharedLibrary` per sostituire automaticamente `libmzwinject.so` (evita crash e blocco Android 14+/17 `Writable dex file` su `mzw.dat`), `libgwallet.so`, `libIAP.so`, `libiapamazon.so`, `libAmazonIapV2Bridge.so`, `libflurry*.so`, `libtapjoy*.so` con `.so` 64-bit 16KB-aligned puliti che esportano tutte le firme originali (`JNI_OnLoad` → `JNI_VERSION_1_6`, altri simboli → `0`).
 
 ---
 
-## 2. Stato dei test su dispositivo reale
+## 2. Procedura di Test su Android 17 (ColorOS 17)
 
-Dispositivo testato: `realme RMX5085EEA` (`arm64`, Kernel `6.6.118-android15`).
-
-### A. Card Wars (`com.turner.cardwars`)
-- **Ricompilazione e installazione**: OK.
-- **Avvio runtime verificato finora**:
-  - `libmain.so` inizializzato (`[0x1100000..0x1109000)`).
-  - `ANativeActivity_onCreate` (`kind=3`), `dlopen(/system/lib64/libandroid.so)`, 10 `dlsym(AMotionEvent_*)`, `JNI_OnLoad` (`kind=1`) e `RegisterNatives(load, unload) -> 0` **completati**.
-- **Problemi aperti**:
-  1. `E/Unity: Unable to find main` subito dopo `RegisterNatives` (la build `ccfcde9` aggiunge i log su `invoke_registered_native`, `JNI->FindClass` e `JNI->GetStringUTFChars` per vedere cosa succede dentro `NativeLoader.load` `0x1104ad8`).
-  2. Thread secondario analytics (`com.comscore.utils.Connectivity`) lancia `NoClassDefFoundError: org.apache.http.params.BasicHttpParams` (dovuto a `targetSdkVersion=30` senza `org.apache.http.legacy`).
-
-### B. Blood & Glory (`com.glu.gladiator`)
-- **Ricompilazione e installazione**: OK (su Google Play Protect toccare *"Installa comunque"*).
-- **Problema aperto**:
-  - Crash immediato all'avvio in `libmzwinject.so` (`pc=0xa328`) con `SIGSEGV (SEGV_ACCERR)` su `x16 = x28 + 0x37000F00` (`x0=0x1b800980 + x2=0x1b800580`, fuori arena 512 MB) subito dopo `marshal_export_args(kind=2)`.
-
----
-
-## 3. Comandi ADB pronti per nuovi test
-
-1. **Log EmuxShim64**:
+1. Attendere il completamento del workflow GitHub Actions su `main` (`Build and Release Emux32 ARM64 APK`) e aggiornare **Emux32** dall'updater in-app (o dalla release `latest`).
+2. Ricompilare gli APK 32-bit originali (**Card Wars** e **Blood & Glory**) tramite Emux32 e installare gli `*_arm64.apk` generati.
+3. Posizionare i file esterni (su Android 17 / ColorOS 17 usare `adb push` se lo Scoped Storage blocca il file manager):
+   - **Card Wars**: `main.92.com.turner.cardwars.obb` → `/sdcard/Android/obb/com.turner.cardwars/`
+   - **Blood & Glory**: cartella `com.glu.gladiator` → `/sdcard/Android/data/com.glu.gladiator/`
+4. Acquisire il Logcat completo dal lancio fino al primo frame OpenGL (o eventuale arresto):
    ```cmd
-   adb logcat -v time -s EmuxShim64
-   ```
-2. **Log Unity**:
-   ```cmd
-   adb logcat -v time -s Unity
-   ```
-3. **Log Crash & Runtime**:
-   ```cmd
-   adb logcat -v time -s AndroidRuntime:E libc:F DEBUG:F
+   adb logcat -c
+   adb logcat -v time -s linker dlopen JNI AndroidRuntime:E EGL OpenGL Unity EmuxShim64 libc:F DEBUG:F
    ```
 
 ---
 
-## 4. Metodo di Lavoro & Prossimi Passi (Audit Offline → Fix in Batch)
-
-Per evitare ricompilazioni e aggiornamenti continui su telefono ad ogni singolo log, si opera con flusso da recompiler desktop:
-1. **Audit offline su PC**: analizzare direttamente i `.so` estratti di *Blood & Glory* (`libmzwinject.so` @ `0xa328`, `libngserv.so`, ecc.) e *Card Wars* (`libmain.so` @ `0x1104ad8`, `libunity.so`, `libmono.so`) sul PC per individuare **tutti insieme** gli opcode ARM32/Thumb-2 mancanti o decodificati male.
-2. **Fix in batch unico**: applicare tutte le correzioni al decoder/emitter/shim in un solo blocco.
-3. **Una sola build e verifica su dispositivo**: aggiornare Emux32 una sola volta e verificare con `adb logcat` (`EmuxShim64`, `Unity`, `AndroidRuntime:E libc:F DEBUG:F`).
+## 3. Verifiche Attese nei Log
+- **Card Wars**: `JNI_OnLoad` di `libmain.so` completa senza `E/Unity: Unable to find main`, `libmono.so` + `libunity.so` caricati via `NativeLoader.load`, `eglCreateWindowSurface` → `eglMakeCurrent` → `eglSwapBuffers frame #1`.
+- **Blood & Glory**: `libmzwinject.so` e `libgwallet.so` risolti come `[STUB]` senza crash `SEGV_ACCERR` né `Writable dex file`; `libmono.so` (3.7 MB) e `libunity.so` (6.3 MB) promossi direttamente in `lib/arm64-v8a/` e caricati senza proxy linker.

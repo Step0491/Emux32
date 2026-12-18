@@ -13,6 +13,8 @@ val emuxBuildTag = (project.findProperty("emuxBuildTag") as String?)
     ?: "Emux32_d${buildNow.format(DateTimeFormatter.ofPattern("dd-MM"))}_t${buildNow.format(DateTimeFormatter.ofPattern("HH-mm"))}"
 val emuxBuildTime = (project.findProperty("emuxBuildTime") as String?)
     ?: buildNow.format(DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm"))
+val emuxVersionCode = (project.findProperty("emuxVersionCode") as String?)?.toIntOrNull()
+    ?: 100
 
 android {
     namespace = "com.emux.translator"
@@ -23,7 +25,7 @@ android {
         applicationId = "com.emux.translator"
         minSdk = 28
         targetSdk = 34
-        versionCode = 1
+        versionCode = emuxVersionCode
         versionName = emuxBuildTag
 
         buildConfigField("String", "BUILD_TAG", "\"$emuxBuildTag\"")

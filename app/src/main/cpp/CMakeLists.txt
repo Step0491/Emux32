@@ -31,6 +31,12 @@ target_link_libraries(
     OpenSLES
 )
 
+target_link_options(
+    emux_shim
+    PRIVATE
+    "-Wl,-z,max-page-size=16384"
+)
+
 # 2. Static AOT Recompiler Engine (ARM32/Thumb ELF32 -> AArch64 ELF64)
 add_library(
     emux_recompiler
@@ -51,4 +57,10 @@ target_include_directories(
 target_link_libraries(
     emux_recompiler
     ${log-lib}
+)
+
+target_link_options(
+    emux_recompiler
+    PRIVATE
+    "-Wl,-z,max-page-size=16384"
 )

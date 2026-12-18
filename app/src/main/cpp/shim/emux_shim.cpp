@@ -2414,13 +2414,30 @@ uint32_t emux_shim_get_thread_sp() {
 __attribute__((visibility("default")))
 void emux_shim_marshal_export_args(uint32_t exportKind, uint64_t* savedArgs4) {
     if (!savedArgs4) return;
-    SHIM_LOGI("marshal_export_args(kind=%u, a0=0x%llx, a1=0x%llx)",
-              exportKind, static_cast<unsigned long long>(savedArgs4[0]), static_cast<unsigned long long>(savedArgs4[1]));
+    SHIM_LOGI("marshal_export_args ENTER (kind=%u, a0=0x%llx, a1=0x%llx, a2=0x%llx, a3=0x%llx)",
+              exportKind,
+              static_cast<unsigned long long>(savedArgs4[0]),
+              static_cast<unsigned long long>(savedArgs4[1]),
+              static_cast<unsigned long long>(savedArgs4[2]),
+              static_cast<unsigned long long>(savedArgs4[3]));
     if (exportKind == 1) {
         savedArgs4[0] = wrapJavaVM(reinterpret_cast<JavaVM*>(savedArgs4[0]));
+        SHIM_LOGI("JNI_OnLoad/Unload marshaled vm32=0x%llx", static_cast<unsigned long long>(savedArgs4[0]));
     } else if (exportKind == 2) {
         savedArgs4[0] = wrapJniEnv(reinterpret_cast<JNIEnv*>(savedArgs4[0]));
         savedArgs4[1] = wrapJniHandle(reinterpret_cast<void*>(savedArgs4[1]));
+        auto isLikelyHostJniPtr = [](uint64_t v) -> bool {
+            uint64_t untagged = v & 0x00FFFFFFFFFFFFFFULL; // strip AArch64 TBI / MTE tag byte
+            return untagged >= 0x0000000100000000ULL && untagged < 0x0000800000000000ULL;
+        };
+        for (int i = 2; i < 8; ++i) {
+            if (isLikelyHostJniPtr(savedArgs4[i])) {
+                uint32_t tok = wrapJniHandle(reinterpret_cast<void*>(savedArgs4[i]));
+                SHIM_LOGI("Java_* arg[%d] hostJni=0x%llx -> handle32=0x%x",
+                          i, static_cast<unsigned long long>(savedArgs4[i]), tok);
+                savedArgs4[i] = tok;
+            }
+        }
     } else if (exportKind == 3) {
         auto* act = reinterpret_cast<ANativeActivity*>(savedArgs4[0]);
         const void* savedState = reinterpret_cast<const void*>(savedArgs4[1]);
@@ -3913,12 +3930,16 @@ EmuxRet2 emux_shim_call_import(
     if (std::strcmp(symName, "eglCreateWindowSurface") == 0) {
         using Fn = void* (*)(void*, void*, void*, const int32_t*);
         auto fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, symName));
-        return ret1(fn ? wrapNdkPtr(fn(
+        void* surf = fn ? fn(
             unwrapNdkPtr<void*>(a0),
             unwrapNdkPtr<void*>(a1),
             unwrapNdkPtr<void*>(a2),
             reinterpret_cast<const int32_t*>(guestToHost(a3))
-        )) : 0);
+        ) : nullptr;
+        uint32_t tok = wrapNdkPtr(surf);
+        SHIM_LOGI("eglCreateWindowSurface(dpy=0x%x, cfg=0x%x, win=0x%x) -> %p (tok=0x%x)",
+                  static_cast<uint32_t>(a0), static_cast<uint32_t>(a1), static_cast<uint32_t>(a2), surf, tok);
+        return ret1(tok);
     }
     if (std::strcmp(symName, "eglCreatePbufferSurface") == 0) {
         using Fn = void* (*)(void*, void*, const int32_t*);
@@ -3932,17 +3953,50 @@ EmuxRet2 emux_shim_call_import(
     if (std::strcmp(symName, "eglCreateContext") == 0) {
         using Fn = void* (*)(void*, void*, void*, const int32_t*);
         auto fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "eglCreateContext"));
-        return ret1(fn ? wrapNdkPtr(fn(unwrapNdkPtr<void*>(a0), unwrapNdkPtr<void*>(a1), unwrapNdkPtr<void*>(a2), reinterpret_cast<const int32_t*>(guestToHost(a3)))) : 0);
+        void* ctx = fn ? fn(unwrapNdkPtr<void*>(a0), unwrapNdkPtr<void*>(a1), unwrapNdkPtr<void*>(a2), reinterpret_cast<const int32_t*>(guestToHost(a3))) : nullptr;
+        uint32_t tok = wrapNdkPtr(ctx);
+        SHIM_LOGI("eglCreateContext(dpy=0x%x, cfg=0x%x) -> %p (tok=0x%x)",
+                  static_cast<uint32_t>(a0), static_cast<uint32_t>(a1), ctx, tok);
+        return ret1(tok);
     }
     if (std::strcmp(symName, "eglMakeCurrent") == 0) {
         using Fn = uint32_t (*)(void*, void*, void*, void*);
         auto fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "eglMakeCurrent"));
-        return ret1(fn ? fn(unwrapNdkPtr<void*>(a0), unwrapNdkPtr<void*>(a1), unwrapNdkPtr<void*>(a2), unwrapNdkPtr<void*>(a3)) : 0);
+        uint32_t ok = fn ? fn(unwrapNdkPtr<void*>(a0), unwrapNdkPtr<void*>(a1), unwrapNdkPtr<void*>(a2), unwrapNdkPtr<void*>(a3)) : 0;
+        SHIM_LOGI("eglMakeCurrent(dpy=0x%x, draw=0x%x, read=0x%x, ctx=0x%x) -> %u",
+                  static_cast<uint32_t>(a0), static_cast<uint32_t>(a1), static_cast<uint32_t>(a2), static_cast<uint32_t>(a3), ok);
+        return ret1(ok);
     }
     if (std::strcmp(symName, "eglSwapBuffers") == 0) {
         using Fn = uint32_t (*)(void*, void*);
         auto fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "eglSwapBuffers"));
-        return ret1(fn ? fn(unwrapNdkPtr<void*>(a0), unwrapNdkPtr<void*>(a1)) : 0);
+        uint32_t ok = fn ? fn(unwrapNdkPtr<void*>(a0), unwrapNdkPtr<void*>(a1)) : 0;
+        static std::atomic<uint32_t> sSwapCount{0};
+        uint32_t n = sSwapCount.fetch_add(1) + 1;
+        if (n <= 3) {
+            SHIM_LOGI("eglSwapBuffers frame #%u -> %u", n, ok);
+        }
+        return ret1(ok);
+    }
+    if (std::strcmp(symName, "eglGetCurrentContext") == 0) {
+        using Fn = void* (*)();
+        auto fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "eglGetCurrentContext"));
+        return ret1(fn ? wrapNdkPtr(fn()) : 0);
+    }
+    if (std::strcmp(symName, "eglGetCurrentSurface") == 0) {
+        using Fn = void* (*)(int32_t);
+        auto fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "eglGetCurrentSurface"));
+        return ret1(fn ? wrapNdkPtr(fn(static_cast<int32_t>(a0))) : 0);
+    }
+    if (std::strcmp(symName, "eglGetError") == 0) {
+        using Fn = int32_t (*)();
+        auto fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "eglGetError"));
+        return ret1(fn ? static_cast<uint64_t>(fn()) : 0x3000u);
+    }
+    if (std::strcmp(symName, "eglSwapInterval") == 0) {
+        using Fn = uint32_t (*)(void*, int32_t);
+        auto fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "eglSwapInterval"));
+        return ret1(fn ? fn(unwrapNdkPtr<void*>(a0), static_cast<int32_t>(a1)) : 0);
     }
     if (std::strcmp(symName, "eglQuerySurface") == 0) {
         using Fn = uint32_t (*)(void*, void*, int32_t, int32_t*);
@@ -4016,6 +4070,43 @@ EmuxRet2 emux_shim_call_import(
     if (std::strcmp(symName, "glTexParameterf") == 0) {
         auto fn = reinterpret_cast<void (*)(uint32_t, uint32_t, float)>(dlsym(RTLD_DEFAULT, symName));
         if (fn) fn(static_cast<uint32_t>(a0), static_cast<uint32_t>(a1), u32ToF32(a2));
+        return ret1(0);
+    }
+    // OpenGL ES 1.1 float & vector APIs (ARM32 softfp R0..R3 -> AArch64 S0..S3 / pointer translation)
+    if (std::strcmp(symName, "glAlphaFunc") == 0 ||
+        std::strcmp(symName, "glFogf") == 0 ||
+        std::strcmp(symName, "glLightModelf") == 0) {
+        auto fn = reinterpret_cast<void (*)(uint32_t, float)>(dlsym(RTLD_DEFAULT, symName));
+        if (fn) fn(static_cast<uint32_t>(a0), u32ToF32(a1));
+        return ret1(0);
+    }
+    if (std::strcmp(symName, "glColor4f") == 0) {
+        auto fn = reinterpret_cast<void (*)(float, float, float, float)>(dlsym(RTLD_DEFAULT, symName));
+        if (fn) fn(u32ToF32(a0), u32ToF32(a1), u32ToF32(a2), u32ToF32(a3));
+        return ret1(0);
+    }
+    if (std::strcmp(symName, "glLightf") == 0 ||
+        std::strcmp(symName, "glMaterialf") == 0 ||
+        std::strcmp(symName, "glTexEnvf") == 0) {
+        auto fn = reinterpret_cast<void (*)(uint32_t, uint32_t, float)>(dlsym(RTLD_DEFAULT, symName));
+        if (fn) fn(static_cast<uint32_t>(a0), static_cast<uint32_t>(a1), u32ToF32(a2));
+        return ret1(0);
+    }
+    if (std::strcmp(symName, "glFogfv") == 0) {
+        auto fn = reinterpret_cast<void (*)(uint32_t, const float*)>(dlsym(RTLD_DEFAULT, symName));
+        if (fn) fn(static_cast<uint32_t>(a0), reinterpret_cast<const float*>(guestToHost(a1)));
+        return ret1(0);
+    }
+    if (std::strcmp(symName, "glLightfv") == 0 ||
+        std::strcmp(symName, "glMaterialfv") == 0 ||
+        std::strcmp(symName, "glTexEnvfv") == 0) {
+        auto fn = reinterpret_cast<void (*)(uint32_t, uint32_t, const float*)>(dlsym(RTLD_DEFAULT, symName));
+        if (fn) fn(static_cast<uint32_t>(a0), static_cast<uint32_t>(a1), reinterpret_cast<const float*>(guestToHost(a2)));
+        return ret1(0);
+    }
+    if (std::strcmp(symName, "glLoadMatrixf") == 0) {
+        auto fn = reinterpret_cast<void (*)(const float*)>(dlsym(RTLD_DEFAULT, symName));
+        if (fn) fn(reinterpret_cast<const float*>(guestToHost(a0)));
         return ret1(0);
     }
 
