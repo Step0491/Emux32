@@ -237,9 +237,9 @@ bool tryDecodeNeon32(uint32_t word, A32Insn& insn) {
         }
     }
 
-    // NEON VLD1 / VST1 (ARM 0xF4xx / Thumb-2 0xF9xx)
-    if ((word & 0xFF100000u) == 0xF4000000u || (word & 0xFF100000u) == 0xF9000000u ||
-        (word & 0xFF100000u) == 0xF4200000u || (word & 0xFF100000u) == 0xF9200000u) {
+    // NEON VLD1 / VST1 (ARM 0xF4xx / Thumb-2 0xF9xx), covering both D=0 (d0..d15) and D=1 (d16..d31)
+    if ((word & 0xFF900000u) == 0xF4000000u || (word & 0xFF900000u) == 0xF9000000u ||
+        (word & 0xFF900000u) == 0xF4200000u || (word & 0xFF900000u) == 0xF9200000u) {
         bool load = ((word >> 21) & 1u) != 0;
         uint32_t type = (word >> 8) & 0xFu;
         if (type == 7 || type == 10 || type == 6 || type == 2) {

@@ -539,7 +539,10 @@ void A64Emitter::translateInsn(const A32Insn& insn, const Elf32Image& image, A64
             case A32Op::Orr: emitOrrReg32(rd, rn, kScratch0); break;
             case A32Op::Orn: emitMvnReg32(kScratch0, kScratch0); emitOrrReg32(rd, rn, kScratch0); break;
             case A32Op::Eor: emitEorReg32(rd, rn, kScratch0); break;
-            case A32Op::Teq: emitEorReg32(31, rn, kScratch0); break;
+            case A32Op::Teq:
+                emitEorReg32(kScratch0, rn, kScratch0);
+                emitAddImm32(31, kScratch0, 0, true); // Set exact N and Z flags for TEQ!
+                break;
             case A32Op::Bic: emitBicReg32(rd, rn, kScratch0); break;
             default: emitNop(); break;
         }
@@ -667,7 +670,10 @@ void A64Emitter::translateInsn(const A32Insn& insn, const Elf32Image& image, A64
                     emitOrrReg32(rd, lhs, kScratch1);
                 }
                 else if (insn.op == A32Op::Eor) emitEorReg32(rd, lhs, rhs);
-                else if (insn.op == A32Op::Teq) emitEorReg32(31, lhs, rhs);
+                else if (insn.op == A32Op::Teq) {
+                    emitEorReg32(kScratch0, lhs, rhs);
+                    emitAddImm32(31, kScratch0, 0, true); // Set exact N and Z flags for TEQ!
+                }
                 else if (insn.op == A32Op::Bic) emitBicReg32(rd, lhs, rhs);
                 if (insn.rd == 15 && insn.op == A32Op::Add) {
                     emitShiftedGotCall(kGotDispatchIndirect);
