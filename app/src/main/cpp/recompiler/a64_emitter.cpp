@@ -322,9 +322,14 @@ void A64Emitter::emitComputeGuestAddr(
     uint8_t shiftAmt,
     bool addOffset,
     uint32_t imm,
-    bool preIndex
+    bool preIndex,
+    uint32_t pcBase
 ) {
     uint8_t rn = mapReg(guestRn);
+    if (guestRn == 15) {
+        emitMovImm32(kScratch0, pcBase);
+        rn = kScratch0;
+    }
     if (regOffset) {
         uint8_t rm = mapReg(guestRm);
         uint32_t s = shiftAmt & 31u;
@@ -733,7 +738,8 @@ void A64Emitter::translateInsn(const A32Insn& insn, const Elf32Image& image, A64
                 else emitMovImm32(rd, poolAddr);
                 break;
             }
-            emitComputeGuestAddr(insn.rn, insn.regOffset, insn.rm, insn.shiftAmt, insn.addOffset, insn.imm, insn.preIndex);
+            uint32_t pcBase = insn.isThumb ? ((insn.pc + 4u) & ~3u) : (insn.pc + 8u);
+            emitComputeGuestAddr(insn.rn, insn.regOffset, insn.rm, insn.shiftAmt, insn.addOffset, insn.imm, insn.preIndex, pcBase);
             if (insn.op == A32Op::Ldr) emitLdrU32Off(rd, kScratch0, 0);
             else if (insn.op == A32Op::Str) emitStrU32Off(rd, kScratch0, 0);
             else if (insn.op == A32Op::Ldrb) emitLdrbU32Off(rd, kScratch0, 0);
@@ -761,7 +767,7 @@ void A64Emitter::translateInsn(const A32Insn& insn, const Elf32Image& image, A64
         }
         case A32Op::Ldrd:
         case A32Op::Strd: {
-            emitComputeGuestAddr(insn.rn, false, 0, 0, insn.addOffset, insn.imm, insn.preIndex);
+            emitComputeGuestAddr(insn.rn, false, 0, 0, insn.addOffset, insn.imm, insn.preIndex, insn.isThumb ? ((insn.pc + 4u) & ~3u) : (insn.pc + 8u));
             uint8_t rt2 = mapReg(insn.rt2);
             if (insn.op == A32Op::Ldrd) {
                 emitLdrU32Off(rd, kScratch0, 0);
@@ -867,11 +873,11 @@ void A64Emitter::translateInsn(const A32Insn& insn, const Elf32Image& image, A64
         case A32Op::VcmpF64: emitFcmp(insn.vd, insn.vm, true, insn.hasImm); break;
         case A32Op::Vcvt: emitFcvt(insn.vd, insn.vm, insn.vcvtOp); break;
         case A32Op::Vldr:
-            emitComputeGuestAddr(insn.rn, false, 0, 0, insn.addOffset, insn.imm, true);
+            emitComputeGuestAddr(insn.rn, false, 0, 0, insn.addOffset, insn.imm, true, insn.isThumb ? ((insn.pc + 4u) & ~3u) : (insn.pc + 8u));
             emitVldr(insn.vd, kScratch0, insn.isDouble);
             break;
         case A32Op::Vstr:
-            emitComputeGuestAddr(insn.rn, false, 0, 0, insn.addOffset, insn.imm, true);
+            emitComputeGuestAddr(insn.rn, false, 0, 0, insn.addOffset, insn.imm, true, insn.isThumb ? ((insn.pc + 4u) & ~3u) : (insn.pc + 8u));
             emitVstr(insn.vd, kScratch0, insn.isDouble);
             break;
         case A32Op::Vpush:

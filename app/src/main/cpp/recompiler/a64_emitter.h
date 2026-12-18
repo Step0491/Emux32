@@ -116,7 +116,7 @@ private:
     void emitAsrImm32(uint8_t rd, uint8_t rn, uint8_t shift);
     void emitRorImm32(uint8_t rd, uint8_t rn, uint8_t shift);
 
-    void emitComputeGuestAddr(uint8_t guestRn, bool regOffset, uint8_t guestRm, uint8_t shiftAmt, bool addOffset, uint32_t imm, bool preIndex);
+    void emitComputeGuestAddr(uint8_t guestRn, bool regOffset, uint8_t guestRm, uint8_t shiftAmt, bool addOffset, uint32_t imm, bool preIndex, uint32_t pcBase = 0);
     void emitLdrU32Off(uint8_t rt, uint8_t rn, uint32_t imm12Scaled);
     void emitStrU32Off(uint8_t rt, uint8_t rn, uint32_t imm12Scaled);
     void emitLdrbU32Off(uint8_t rt, uint8_t rn, uint32_t imm12);
